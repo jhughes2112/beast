@@ -815,6 +815,12 @@ public static class PauseAndTrialTests
 		(bool ok, string name) = orchestrator.StartDelegate(parent, "Developer", "gemm_bench", "Build the bench.", 0);
 		ctx.Assert(ok && name == "Developer gemm_bench", $"Mailbox: assign returns at once with the agent's name ({name})");
 		ctx.Assert(parent.MailboxWaiting, "Mailbox: and the caller waits on it");
+		bool shownWorking = false;
+		foreach ((FrameType type, string text) in transport.Snapshot())
+		{
+			shownWorking = shownWorking || (type == FrameType.Activity && text == $"{SessionActivity.Waiting} 1");
+		}
+		ctx.Assert(shownWorking, "Mailbox: the delegate counts as a process of the caller's, which shows as waiting on it");
 
 		(bool second, string refusal) = orchestrator.StartDelegate(parent, "Developer", "other", "Another.", 0);
 		ctx.Assert(!second && refusal.Contains("only one piece of work can be out at a time", StringComparison.Ordinal), $"Mailbox: a second assignment is refused while one is out ({refusal})");

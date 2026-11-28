@@ -109,6 +109,9 @@ public class SessionHandler
 		_activeSession.SendStats();
 		_activeSession.AnnounceToClient();
 
+		// Restored with work still out: that work shows as a running process until the report lands.
+		_activeSession.ShowWaitingOnMailbox();
+
 		Role? role = null;
 
 		ResetScope(ct);

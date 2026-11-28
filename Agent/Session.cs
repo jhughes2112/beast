@@ -382,7 +382,8 @@ public class Session
 	}
 
 	// What the client shows this session doing (SessionActivity): model requests in flight, the processes
-	// it has running (SessionProcesses counts them), and the busy count above. Sent only when it changes.
+	// it has running (SessionProcesses counts them, and a delegate its mailbox waits on is one more), and the
+	// busy count above. Sent only when it changes.
 	private readonly object _activityLock = new object();
 	private          int    _modelCalls;
 	private          int    _processes;
@@ -408,10 +409,13 @@ public class Session
 
 	private void ReportActivity()
 	{
-		int    processes = Volatile.Read(ref _processes);
+		// A delegate counts toward the processes, but a session waiting only on it is waiting, not working.
+		int    jobs      = Volatile.Read(ref _processes);
+		bool   delegated = MailboxWaiting;
+		int    processes = jobs + (delegated ? 1 : 0);
 		string kind      = Volatile.Read(ref _modelCalls) > 0 ? SessionActivity.Receiving
-			: processes > 0 ? SessionActivity.Working
-			: Volatile.Read(ref _busyCount) > 0 ? SessionActivity.Waiting
+			: jobs > 0 ? SessionActivity.Working
+			: Volatile.Read(ref _busyCount) > 0 || delegated ? SessionActivity.Waiting
 			: SessionActivity.Idle;
 		string activity = $"{kind} {processes}";
 		bool   changed;
@@ -645,6 +649,7 @@ public class Session
 		{
 			_data.Mailbox = new Mailbox(childId, name, false, false, string.Empty, 0);
 		}
+		ShowWaitingOnMailbox();
 	}
 
 	// Files the delegate's report. False when this session is not waiting on that delegate.
@@ -660,7 +665,22 @@ public class Session
 				filled        = true;
 			}
 		}
+
+		EndWaitingOnMailbox();
 		return filled;
+	}
+
+	// Work handed out and not yet reported counts as one of the session's processes, so the client shows it
+	// working (and counts it) though its own turn has ended. Called again when a handler starts, for a
+	// session restored with work out.
+	public void ShowWaitingOnMailbox()
+	{
+		ReportActivity();
+	}
+
+	private void EndWaitingOnMailbox()
+	{
+		ReportActivity();
 	}
 
 	// Takes a delivered report out, emptying the mailbox; null while nothing has been delivered.
@@ -704,6 +724,8 @@ public class Session
 			mailbox       = _data.Mailbox;
 			_data.Mailbox = null;
 		}
+
+		EndWaitingOnMailbox();
 		return mailbox;
 	}
 
@@ -713,6 +735,7 @@ public class Session
 		{
 			_data.Mailbox = mailbox;
 		}
+		ShowWaitingOnMailbox();
 	}
 
 	// The notice that wakes a session whose delegate has reported. Fixed text, so a restart can tell

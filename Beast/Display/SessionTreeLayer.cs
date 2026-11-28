@@ -61,7 +61,8 @@ internal static class SessionTreeLayer
 			// termination hue, and anything else reads open or done by whether F9 has something to do.
 			// The active row brightens its own color, and selection shows only through the row
 			// background — either way the hue stays readable.
-			bool done   = ActionFor(info) == PlayAction.None;
+			// Processes still running (background jobs, or a delegate its mailbox waits on) keep it at work.
+			bool done   = ActionFor(info) == PlayAction.None && info.Processes == 0;
 			Rgb  nameFg = info.Status switch
 			{
 				SessionStatus.Success => successFg,
@@ -86,7 +87,7 @@ internal static class SessionTreeLayer
 			bool   isWaiting = waiting.Contains(info.Id);
 			bool   isMarked  = marked.Contains(info.Id);
 			bool   running   = SessionTree.IsRunning(info, sessions, waiting) || info.Processes > 0;
-			string doing     = info.Activity == SessionActivity.Receiving ? "↓ " : info.Activity == SessionActivity.Working || info.Processes > 0 ? "@ " : "▶ ";
+			string doing     = info.Activity == SessionActivity.Receiving ? "↓ " : info.Activity == SessionActivity.Working ? "@ " : "▶ ";
 			string marker    = isWaiting ? "! " : isMarked ? "✗ " : running ? doing : "  ";
 			Rgb    markerFg  = isWaiting ? waitingFg : isMarked ? markFg : busyFg;
 
