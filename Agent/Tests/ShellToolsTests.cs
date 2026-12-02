@@ -16,6 +16,7 @@ public static class ShellToolsTests
 		{
 			TestEdgeCases(ctx);
 			TestRunCommand(ctx);
+			TestRecursiveGrep(ctx);
 		}
 		finally
 		{
@@ -33,6 +34,50 @@ public static class ShellToolsTests
 		ctx.Assert(emptyCmd.StdErr.Contains("Error") && emptyCmd.StdErr.Contains("empty"), "ShellTools: empty command returns error");
 
 		// Non-existent working directory - can't test this easily without changing CWD
+	}
+
+	// Recursive grep is refused before it runs; any other grep, and rg, is left alone.
+	private static void TestRecursiveGrep(TestContext ctx)
+	{
+		string[] refused =
+		{
+			"grep -r foo .",
+			"grep -rn 'foo' src",
+			"cd /workspace && grep -inR foo",
+			"egrep --recursive 'a|b' .",
+			"grep -d recurse foo .",
+			"grep --directories=recurse foo .",
+			"grep -drecurse foo .",
+			"/usr/bin/grep -r foo .",
+			"find . -name '*.cs' | xargs grep -lr foo",
+			"rgrep foo .",
+			"echo hi; grep -A3 -r foo .",
+			"cd /workspace && grep -rn \"CanonicalPrefixBytes\\|ReadPrefix\" --include=*.cs -l . | grep -v obj/ | grep -v bin/",
+		};
+		foreach (string command in refused)
+		{
+			ctx.Assert(ShellTools.HasRecursiveGrep(command), $"ShellTools: recursive grep refused: {command}");
+		}
+
+		string[] allowed =
+		{
+			"grep foo file.txt",
+			"ls | grep -i foo",
+			"grep -e '-r' file.txt -n",
+			"grep 'a -r b' file.txt",
+			"grep -m5 foo file.txt",
+			"git grep -r foo",
+			"rg -r bar foo .",
+			"ls -R | grep foo",
+			"dotnet build 2>&1 | grep -E 'error|warn'",
+		};
+		foreach (string command in allowed)
+		{
+			ctx.Assert(!ShellTools.HasRecursiveGrep(command), $"ShellTools: grep allowed: {command}");
+		}
+
+		ToolResult result = ShellTools.BashAsync("testid", "grep -r foo .", null, string.Empty, CancellationToken.None).GetAwaiter().GetResult();
+		ctx.Assert(result.ExitCode == 1 && result.StdErr.Contains("rg"), "ShellTools: recursive grep refused with a pointer to rg");
 	}
 
 	private static void TestRunCommand(TestContext ctx)

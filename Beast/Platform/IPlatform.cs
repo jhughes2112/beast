@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 
 
-internal enum InputEventType { Key, MouseClick, MouseWheel, MouseMove, Paste }
+internal enum InputEventType { Key, MouseClick, MouseWheel, MouseMove, MouseUp, Paste }
 
 internal struct ConsoleInputEvent
 {
@@ -14,6 +14,7 @@ internal struct ConsoleInputEvent
 	internal bool           Shift;      // Shift held during a MouseClick or wheel (shift-click = add-to-clipboard; shift+wheel = pan)
 	internal bool           Horizontal; // a horizontal wheel (tilt / trackpad) rather than the vertical wheel
 	internal bool           Right;      // MouseClick: the right button rather than the left (right-click = paste)
+	internal bool           LeftHeld;   // MouseMove: the left button is down, so the move is a drag
 	internal string         Text;       // full text for a coalesced paste burst (newlines preserved)
 }
 

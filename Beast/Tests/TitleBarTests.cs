@@ -97,7 +97,7 @@ public static class TitleBarTests
 		ctx.AssertEqual(PlayAction.Pause,  SessionTreeLayer.ActionFor(Info("a", true, false, false)), "F9: a working session pauses");
 		ctx.AssertEqual( PlayAction.Play,   SessionTreeLayer.ActionFor(Info("a", true, true, false)), "F9: one finishing its turn under a pause plays");
 		ctx.AssertEqual( PlayAction.Play,   SessionTreeLayer.ActionFor(Info("a", false, true, true)), "F9: a paused session with a turn to send plays");
-		ctx.AssertEqual( PlayAction.Play,  SessionTreeLayer.ActionFor(Info("a", false, false, true)), "F9: so does one parked by Esc or a failure");
+		ctx.AssertEqual( PlayAction.Play,  SessionTreeLayer.ActionFor(Info("a", false, false, true)), "F9: so does one parked by an interrupt or a failure");
 		ctx.AssertEqual( PlayAction.None, SessionTreeLayer.ActionFor(Info("a", false, false, false)), "F9: nothing for a finished session");
 		ctx.AssertEqual( PlayAction.None,  SessionTreeLayer.ActionFor(Info("a", false, true, false)), "F9: nor a paused one that has nothing left to send");
 	}

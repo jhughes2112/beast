@@ -59,6 +59,14 @@ internal static class WindowsConsole
 	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
 	private static extern bool ReadConsoleInputW(IntPtr hConsoleInput, [Out] INPUT_RECORD[] lpBuffer, uint nLength, out uint lpNumberOfEventsRead);
 
+	// Whether the last mouse button change left the left button down, so its release can be reported.
+	private static bool _leftWasDown;
+
+	[DllImport("user32.dll")]
+	private static extern short GetAsyncKeyState(int vKey);
+
+	private const int VK_SHIFT = 0x10;
+
 	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
 	private static extern bool PeekConsoleInputW(IntPtr hConsoleInput, [Out] INPUT_RECORD[] lpBuffer, uint nLength, out uint lpNumberOfEventsRead);
 
@@ -236,6 +244,13 @@ internal static class WindowsConsole
 			bool ctrl  = (k.dwControlKeyState & 0x000Cu) != 0;
 			bool alt   = (k.dwControlKeyState & 0x0003u) != 0;
 
+			// Under VT input Enter arrives as a bare '\r' with no modifier bits, so Shift+Enter would read as
+			// Enter. The keyboard itself still says whether Shift is down while the record is read.
+			if (k.UnicodeChar == '\r' && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
+			{
+				shift = true;
+			}
+
 			// With VT input enabled, editing/control keys (Tab, Backspace, Enter, Ctrl-letter, etc.)
 			// arrive as char records carrying a control character in UnicodeChar with wVirtualKeyCode == 0.
 			// Translate the control char back into the ConsoleKey/modifier shape DisplayScreen expects.
@@ -267,16 +282,25 @@ internal static class WindowsConsole
 			// Button presses only: the matching release arrives with no button bits set and is
 			// ignored, so one physical click produces one event. Quick Edit is off, so the right
 			// button is ours rather than the console host's own paste.
+			bool leftDown = (m.dwButtonState & LEFT_BUTTON) != 0;
 			if (m.dwEventFlags == 0 && (m.dwButtonState & (LEFT_BUTTON | RIGHT_BUTTON)) != 0)
 			{
 				bool clickShift = (m.dwControlKeyState & 0x0010u) != 0;
 				bool right      = (m.dwButtonState & RIGHT_BUTTON) != 0;
+				_leftWasDown    = leftDown;
 				return new ConsoleInputEvent { Type = InputEventType.MouseClick, Col = m.MouseX, Row = m.MouseY, Shift = clickShift, Right = right };
+			}
+
+			// The left button's release: a button change that leaves it up, after a press that put it down.
+			if (m.dwEventFlags == 0 && _leftWasDown && !leftDown)
+			{
+				_leftWasDown = false;
+				return new ConsoleInputEvent { Type = InputEventType.MouseUp, Col = m.MouseX, Row = m.MouseY };
 			}
 
 			if ((m.dwEventFlags & 0x0001u) != 0) // MOUSE_MOVED
 			{
-				return new ConsoleInputEvent { Type = InputEventType.MouseMove, Col = m.MouseX, Row = m.MouseY };
+				return new ConsoleInputEvent { Type = InputEventType.MouseMove, Col = m.MouseX, Row = m.MouseY, LeftHeld = leftDown };
 			}
 		}
 

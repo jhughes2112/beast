@@ -77,6 +77,7 @@ public class DisplayScreen : IDisplay
 		public static readonly Rgb ScrollThumb   = new Rgb( 84,  84,  88); // 240
 		public static readonly Rgb ScrollTrack   = new Rgb( 20,  20,  22); // 233
 		public static readonly Rgb HoverBar      = new Rgb(124, 124, 128); // 244
+		public static readonly Rgb SelectionTint = new Rgb( 70, 110, 170); // a dragged rectangle, about to be or just copied
 		public static readonly Rgb Background    = new Rgb(  0,   0,   0);
 
 		// Pre-built SGR strings derived from the palette above.
@@ -164,6 +165,19 @@ public class DisplayScreen : IDisplay
 	private readonly HashSet<string> _waitingSessions   = new HashSet<string>(StringComparer.Ordinal);
 	// The screen row of the F10 panel's Pause/Play button, for clicks.
 	private int _treeButtonRow = -1;
+
+	// A left press waits for its release: let go on the same cell it is a click, dragged to another cell it
+	// selects the rectangle between the two, which is copied as the plain text on screen when let go. The
+	// copied rectangle stays highlighted until the next press or key.
+	private ConsoleInputEvent _pressEvent;
+	private bool              _pressPending;
+	private bool              _replayClick;
+	private bool              _selecting;
+	private bool              _selectionShown;
+	private int               _selAnchorRow;
+	private int               _selAnchorCol;
+	private int               _selEndRow;
+	private int               _selEndCol;
 	// Where the calibration box was last drawn, so a click on it stays on it. Empty when it is not up.
 	private Rect _calibrationPopupRect = new Rect(0, 0, 0, 0);
 
@@ -172,6 +186,14 @@ public class DisplayScreen : IDisplay
 
 	private string _currentInputText   = "";
 	private int    _currentInputCursor = 0;
+
+	// The first wrapped input line on screen when the input is taller than its rows. It follows the cursor
+	// until the wheel scrolls the input, and follows again at the next edit or cursor move.
+	private int  _inputTop           = 0;
+	private bool _inputFollowsCursor = true;
+	// Where the input rows were last drawn, so the wheel over them scrolls the input instead of the history.
+	private int _inputStartRow  = -1;
+	private int _inputRowsShown = 0;
 	// Plain-text submissions that have been sent to the agent but not yet echoed back as a user
 	// message — the agent decides when to consume them mid-turn. Shown as a dim ghost overlay just
 	// above the input separator. Keyed by session id so each session keeps its own pending text: a
@@ -821,13 +843,35 @@ public class DisplayScreen : IDisplay
 	}
 
 	// Pauses or plays every agent, from the orchestrator down: the agent walks the tree, whichever session
-	// the command is sent from. A tree with nothing for F9 to do is left alone. Called under the console lock.
+	// the command is sent from. A pause stops at once: streams and tools in flight are interrupted, and a
+	// running command is killed. A tree with nothing for F9 to do is left alone. Called under the console lock.
 	private void TogglePause()
 	{
 		PlayAction action = SessionTreeLayer.TreeAction(_sessionList);
 		if (action != PlayAction.None)
 		{
 			_ = SendToAsync(_sessionActiveId, action == PlayAction.Pause ? "/pause" : "/resume");
+		}
+	}
+
+	// Ctrl+C and Ctrl+D leave only while no agent is at work, so a stray press cannot drop a running session;
+	// /quit still leaves at once. While something works, the status line says how to stop it first.
+	private void RequestExitUnlessBusy()
+	{
+		bool busy;
+		lock (_consoleLock)
+		{
+			_followReadyTick = 0;
+			busy             = _agentBusy || SessionTreeLayer.TreeAction(_sessionList) == PlayAction.Pause;
+		}
+
+		if (busy)
+		{
+			SetStatus("Agent is busy, stop it with F9");
+		}
+		else
+		{
+			_requestExit?.Invoke();
 		}
 	}
 
@@ -1178,12 +1222,14 @@ public class DisplayScreen : IDisplay
 
 		int rawInputRows = InputLayer.ComputeInputRows(_currentInputText, w);
 		int inputRows    = Math.Min(rawInputRows, Math.Min(MaxInputRows, Math.Max(1, h / 3)));
-		int skip         = rawInputRows - inputRows;
+		int skip         = InputTopFor(rawInputRows, inputRows, w);
 
 		int statusRow    = h - 1;
 		int inputEndRow  = h - 2;
 		int inputStart   = inputEndRow - inputRows + 1;
 		int separatorRow = inputStart - 1;
+		_inputStartRow   = inputStart;
+		_inputRowsShown  = inputRows;
 
 		// Recompute completion matches each frame so the popup stays in sync with the buffer.
 		RecomputeCompletions();
@@ -1456,9 +1502,17 @@ public class DisplayScreen : IDisplay
 		// the narrowed history width and sits just left of the moved scrollbar rather than hiding under the
 		// panel. Drawn after the glow (and after the panel) so it stays crisp. Clicking it copies that block
 		// (Shift+click appends) — handled in the MouseClick branch.
-		if (_mouseRow >= 0 && _mouseRow < historyH && _mouseCol >= 0 && _mouseCol < historyW && SlotAtTerminalRow(_mouseRow).HasValue)
+		// Not while a rectangle is selected: the glyph would be copied with the text under it.
+		bool selecting = _selecting || _selectionShown;
+		if (!selecting && _mouseRow >= 0 && _mouseRow < historyH && _mouseCol >= 0 && _mouseCol < historyW && SlotAtTerminalRow(_mouseRow).HasValue)
 		{
 			frame.WriteText(historyW - 6, _mouseRow, "⧉ ", Palette.CopyIconFg, Palette.CopyIconBg, CellStyle.Bold);
+		}
+
+		// A dragged rectangle: only the background is tinted, so the characters copied are the ones drawn.
+		if (selecting)
+		{
+			new BackgroundTintEffect(Palette.SelectionTint, 0.55f).Apply(frame, SelectionRect());
 		}
 
 		// 6. Emit. With a matching previous frame only the changed cells are written; a first frame,
@@ -1480,9 +1534,17 @@ public class DisplayScreen : IDisplay
 		}
 		_lastFrame = frame;
 
+		// The cursor's line may be scrolled out of the input's rows by the wheel: then no cursor is shown.
 		(int curRow, int curCol) = GetCursorScreenPos(inputStart, skip, w);
-		_drawBuf.Append("\x1b[").Append(Math.Max(1, Math.Min(h, curRow + 1))).Append(';').Append(Math.Max(1, curCol + 1)).Append('H');
-		_drawBuf.Append("\x1b[?25h");
+		if (curRow >= inputStart && curRow < inputStart + inputRows)
+		{
+			_drawBuf.Append("\x1b[").Append(Math.Max(1, Math.Min(h, curRow + 1))).Append(';').Append(Math.Max(1, curCol + 1)).Append('H');
+			_drawBuf.Append("\x1b[?25h");
+		}
+		else
+		{
+			_drawBuf.Append("\x1b[?25l");
+		}
 
 		Console.Write(_drawBuf);
 		Console.Out.Flush();
@@ -1754,8 +1816,73 @@ public class DisplayScreen : IDisplay
 	private (int Row, int Col) GetCursorScreenPos(int inputStartRow, int skip, int w)
 	{
 		(int lineIdx, int col) = InputLayer.CursorInInputLines(_currentInputText, _currentInputCursor, w);
-		int visibleLine        = Math.Max(0, lineIdx - skip);
-		return (inputStartRow + visibleLine, col);
+		return (inputStartRow + lineIdx - skip, col);
+	}
+
+	// The dragged rectangle, corners inclusive, whichever way the drag went.
+	private Rect SelectionRect()
+	{
+		int left = Math.Min(_selAnchorCol, _selEndCol);
+		int top  = Math.Min(_selAnchorRow, _selEndRow);
+		return new Rect(left, top, Math.Abs(_selEndCol - _selAnchorCol) + 1, Math.Abs(_selEndRow - _selAnchorRow) + 1);
+	}
+
+	// The characters drawn in a rectangle of the screen, one line per row with its trailing spaces dropped:
+	// no colors or styles, and a wide glyph's reserved second cell is not repeated as a space.
+	internal static string TextInRect(Screen screen, Rect rect)
+	{
+		Rect          r     = rect.Intersect(screen.Bounds);
+		List<string>  lines = new List<string>();
+		StringBuilder line  = new StringBuilder();
+		for (int y = r.Y; y < r.Bottom; y++)
+		{
+			line.Clear();
+			for (int x = r.X; x < r.Right; x++)
+			{
+				char ch = screen.Get(x, y).Ch;
+				line.Append(ch == '\0' ? ' ' : ch);
+				if (CharWidth.Of(ch) == 2)
+				{
+					x++;
+				}
+			}
+			lines.Add(line.ToString().TrimEnd());
+		}
+		return string.Join("\n", lines);
+	}
+
+	// Copies what the drag covered, as drawn in the last frame, and keeps it highlighted. Called under the console lock.
+	private void CopySelection()
+	{
+		Rect rect       = SelectionRect();
+		_selecting      = false;
+		_selectionShown = true;
+		if (_lastFrame != null)
+		{
+			Platform.Current.SetClipboardText(TextInRect(_lastFrame, rect));
+			SetStatus(rect.H == 1 ? "Copied 1 line" : $"Copied {rect.H} lines");
+		}
+	}
+
+	// The first input line to draw: scrolled by the wheel, or moved just enough to keep the cursor's line in
+	// view, and never past either end of the text.
+	private int InputTopFor(int rawInputRows, int inputRows, int w)
+	{
+		if (_inputFollowsCursor)
+		{
+			(int lineIdx, int _) = InputLayer.CursorInInputLines(_currentInputText, _currentInputCursor, w);
+			if (lineIdx < _inputTop)
+			{
+				_inputTop = lineIdx;
+			}
+			else if (lineIdx >= _inputTop + inputRows)
+			{
+				_inputTop = lineIdx - inputRows + 1;
+			}
+		}
+
+		_inputTop = Math.Clamp(_inputTop, 0, rawInputRows - inputRows);
+		return _inputTop;
 	}
 
 	private float ComputeScrollbarOpacity()
@@ -1896,6 +2023,7 @@ public class DisplayScreen : IDisplay
 		{
 			_currentInputText   = text;
 			_currentInputCursor = cursor;
+			_inputFollowsCursor = true;
 			Redraw();
 		}
 	}
@@ -2245,6 +2373,16 @@ public class DisplayScreen : IDisplay
 					_followReadyTick = 0;
 					_mouseRow        = inputEv.Row;
 					_mouseCol        = inputEv.Col;
+
+					// Dragging off the pressed cell turns the press into a selection.
+					bool movedOff = inputEv.Row != _pressEvent.Row || inputEv.Col != _pressEvent.Col;
+					if (_pressPending && inputEv.LeftHeld && (_selecting || movedOff))
+					{
+						_selecting = true;
+						_selEndRow = inputEv.Row;
+						_selEndCol = inputEv.Col;
+					}
+
 					// Over the session-tree panel there is no history block to highlight.
 					bool overPanel = MouseBlockedByWindow(inputEv.Row, inputEv.Col) || (_sessionTreeOpen && inputEv.Col >= _historyWidth);
 					int? slot      = overPanel ? null : SlotAtTerminalRow(inputEv.Row);
@@ -2266,6 +2404,17 @@ public class DisplayScreen : IDisplay
 					// A window is on top: the history behind it does not scroll.
 					if (MouseBlockedByWindow(inputEv.Row, inputEv.Col))
 					{
+						continue;
+					}
+
+					// Over an input taller than its rows the wheel scrolls the input. The cursor stays where it was,
+					// and the next edit or cursor move brings its line back into view.
+					bool overInput = inputEv.Row >= _inputStartRow && inputEv.Row < _inputStartRow + _inputRowsShown;
+					if (overInput && InputLayer.ComputeInputRows(_currentInputText, _lastWidth) > _inputRowsShown)
+					{
+						_inputFollowsCursor = false;
+						_inputTop          += inputEv.WheelDelta > 0 ? -3 : 3;
+						Redraw();
 						continue;
 					}
 
@@ -2331,8 +2480,53 @@ public class DisplayScreen : IDisplay
 				continue;
 			}
 
+			// Letting go of the left button: the end of a drag copies its rectangle, anything else was a click,
+			// which is handled now by passing the press round again.
+			if (inputEv.Type == InputEventType.MouseUp)
+			{
+				lock (_consoleLock)
+				{
+					if (_selecting)
+					{
+						_selEndRow = inputEv.Row;
+						_selEndCol = inputEv.Col;
+						CopySelection();
+						Redraw();
+					}
+					else if (_pressPending)
+					{
+						_replayClick  = true;
+						_stashedInput = _pressEvent;
+					}
+					_pressPending = false;
+				}
+				continue;
+			}
+
+			// A left press only marks where a drag would start; the click itself waits for the release.
+			if (inputEv.Type == InputEventType.MouseClick && !_replayClick)
+			{
+				lock (_consoleLock)
+				{
+					_pressEvent   = inputEv;
+					_pressPending = !MouseBlockedByWindow(inputEv.Row, inputEv.Col);
+					_selecting    = false;
+					_selAnchorRow = inputEv.Row;
+					_selAnchorCol = inputEv.Col;
+					_selEndRow    = inputEv.Row;
+					_selEndCol    = inputEv.Col;
+					if (_selectionShown)
+					{
+						_selectionShown = false;
+						Redraw();
+					}
+				}
+				continue;
+			}
+
 			if (inputEv.Type == InputEventType.MouseClick)
 			{
+				_replayClick = false;
 				lock (_consoleLock)
 				{
 					_mouseRow     = inputEv.Row;
@@ -2447,16 +2641,21 @@ public class DisplayScreen : IDisplay
 			bool           alt   = key.Modifiers.HasFlag(ConsoleModifiers.Alt);
 			bool           shift = key.Modifiers.HasFlag(ConsoleModifiers.Shift);
 
+			// A key ends the copied rectangle's highlight.
+			lock (_consoleLock)
+			{
+				if (_selectionShown)
+				{
+					_selectionShown = false;
+					Redraw();
+				}
+			}
+
 			// Ctrl+C asks to leave whatever is open, as it did when it was a console signal; the exit path
 			// keeps a second press from stacking another question.
 			if (key.Key == ConsoleKey.C && ctrl)
 			{
-				lock (_consoleLock)
-				{
-					_followReadyTick = 0;
-				}
-
-				_requestExit?.Invoke();
+				RequestExitUnlessBusy();
 				continue;
 			}
 
@@ -3011,11 +3210,6 @@ public class DisplayScreen : IDisplay
 					historySavedDraft = "";
 					SetInput("", 0);
 				}
-				else
-				{
-					// Empty input — interrupt any in-progress agent turn.
-					_ = SendAsync("/cancel");
-				}
 			}
 			else if (key.Key == ConsoleKey.F9)
 			{
@@ -3106,12 +3300,7 @@ public class DisplayScreen : IDisplay
 			}
 			else if (key.Key == ConsoleKey.D && ctrl)
 			{
-				lock (_consoleLock)
-				{
-					_followReadyTick = 0;
-				}
-
-				_requestExit?.Invoke();
+				RequestExitUnlessBusy();
 			}
 			else if (key.Key == ConsoleKey.O && ctrl)
 			{

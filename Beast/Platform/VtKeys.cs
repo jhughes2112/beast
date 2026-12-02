@@ -130,6 +130,15 @@ internal static class VtKeys
 			return KeyEvent('\t', ConsoleKey.Tab, true, alt, ctrl);
 		}
 
+		// A modified Enter, as terminals that report one send it: ESC [ 13 ; mod u (kitty, fixterms) or
+		// ESC [ 27 ; mod ; 13 ~ (xterm modifyOtherKeys).
+		string[] parts = paramStr.Split(';');
+		if ((final == 'u' && parts.Length == 2 && parts[0] == "13") || (final == '~' && parts.Length == 3 && parts[0] == "27" && parts[2] == "13"))
+		{
+			int m = int.TryParse(parts[1], out int enterMod) ? enterMod - 1 : 0;
+			return KeyEvent('\r', ConsoleKey.Enter, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0);
+		}
+
 		ConsoleKey key;
 		if (final == '~')
 		{
@@ -235,14 +244,20 @@ internal static class VtKeys
 			return new ConsoleInputEvent { Type = InputEventType.MouseWheel, Col = col, Row = row, WheelDelta = delta, Horizontal = horizontal, Shift = shift };
 		}
 
-		if ((cb & 0x20) != 0) // motion
+		if ((cb & 0x20) != 0) // motion; button 0 still down makes it a drag
 		{
-			return new ConsoleInputEvent { Type = InputEventType.MouseMove, Col = col, Row = row };
+			return new ConsoleInputEvent { Type = InputEventType.MouseMove, Col = col, Row = row, LeftHeld = btn == 0 };
 		}
 
 		if (press && (btn == 0 || btn == 2)) // left or right button press
 		{
 			return new ConsoleInputEvent { Type = InputEventType.MouseClick, Col = col, Row = row, Shift = shift, Right = btn == 2 };
+		}
+
+		// A left release: SGR reports it with 'm', the X10 protocol as a press of button 3.
+		if ((!press && btn == 0) || (press && btn == 3))
+		{
+			return new ConsoleInputEvent { Type = InputEventType.MouseUp, Col = col, Row = row };
 		}
 
 		return new ConsoleInputEvent { Type = InputEventType.MouseMove, Col = col, Row = row };

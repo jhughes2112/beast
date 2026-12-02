@@ -30,6 +30,126 @@ public static class ShellTools
 		return Sandbox.CountingTime && kScreenshotFlag.IsMatch(command);
 	}
 
+	private const string kRecursiveGrepRefusal = "This command was not run because it uses a recursive grep (grep -r, -R, --recursive, -d recurse or rgrep). The workspace is a slow host mount, and a recursive grep opens and reads every file under it, build output included, which takes minutes. Use rg instead: it searches folders by default and skips what .gitignore lists. In rg, -r means replace, not recursive; use -g '*.cs' or -t cs instead of --include, and -uu to search ignored files too.";
+
+	// Stands in for whatever ends one simple command (| ; & ( ) ` or a newline) in ShellWords.
+	private const string kCommandEnd = "\n";
+
+	// The grep options whose value may follow in the same word (-m5, -A3), so the rest of the word is no flag.
+	private const string kGrepValueFlags = "efmABCdD";
+
+	// A command's words with quotes removed, kCommandEnd between simple commands. Close enough to bash for
+	// spotting flags; a command that hides one (a variable, an alias, eval) is simply not caught.
+	private static List<string> ShellWords(string command)
+	{
+		List<string>  words  = new List<string>();
+		StringBuilder word   = new StringBuilder();
+		bool          inWord = false;
+		char          quote  = '\0';
+		foreach (char c in command)
+		{
+			if (quote != '\0')
+			{
+				if (c == quote)
+				{
+					quote = '\0';
+				}
+				else
+				{
+					word.Append(c);
+				}
+			}
+			else if (c == '\'' || c == '"')
+			{
+				quote  = c;
+				inWord = true;
+			}
+			else if (char.IsWhiteSpace(c) || "|;&()`".IndexOf(c) >= 0)
+			{
+				if (inWord)
+				{
+					words.Add(word.ToString());
+					word.Clear();
+					inWord = false;
+				}
+
+				if (c == '\n' || "|;&()`".IndexOf(c) >= 0)
+				{
+					words.Add(kCommandEnd);
+				}
+			}
+			else
+			{
+				word.Append(c);
+				inWord = true;
+			}
+		}
+
+		if (inWord)
+		{
+			words.Add(word.ToString());
+		}
+		return words;
+	}
+
+	// Whether one word of a grep's arguments asks it to recurse; previous is the word before it, for -d recurse.
+	private static bool IsRecursiveGrepFlag(string word, string previous)
+	{
+		bool recursive = word == "--recursive" || word == "--dereference-recursive" || word == "--directories=recurse" || (word == "recurse" && (previous == "-d" || previous == "--directories"));
+
+		// The value of the option before it (grep -e -r searches for "-r").
+		bool isValue = (previous.Length == 2 && previous[0] == '-' && kGrepValueFlags.IndexOf(previous[1]) >= 0) || previous == "--regexp" || previous == "--file";
+		if (!recursive && !isValue && word.Length > 1 && word[0] == '-' && word[1] != '-')
+		{
+			// A cluster of short flags (-rn, -inR): stop at the first one whose value takes the rest of the word.
+			for (int i = 1; i < word.Length; i++)
+			{
+				char flag = word[i];
+				if (flag == 'r' || flag == 'R' || (flag == 'd' && word.Substring(i + 1) == "recurse"))
+				{
+					recursive = true;
+				}
+
+				if (recursive || kGrepValueFlags.IndexOf(flag) >= 0)
+				{
+					break;
+				}
+			}
+		}
+		return recursive;
+	}
+
+	// Whether a command runs grep recursively anywhere in it (after xargs, sudo, time or a pipe too). git grep
+	// searches only what git tracks, so it is left alone.
+	internal static bool HasRecursiveGrep(string command)
+	{
+		bool   found    = false;
+		bool   inGrep   = false;
+		string previous = string.Empty;
+		foreach (string word in ShellWords(command))
+		{
+			string program = Path.GetFileName(word);
+			if (word == kCommandEnd)
+			{
+				inGrep = false;
+			}
+			else if (program == "rgrep")
+			{
+				found = true;
+			}
+			else if ((program == "grep" || program == "egrep" || program == "fgrep") && previous != "git")
+			{
+				inGrep = true;
+			}
+			else if (inGrep && IsRecursiveGrepFlag(word, previous))
+			{
+				found = true;
+			}
+			previous = word;
+		}
+		return found;
+	}
+
 	// PATH for readonly_bash: a directory of symlinks to a curated read-only command set, created in the
 	// Dockerfile. Restricted bash resolves only bare command names through PATH, so this directory is the
 	// entire universe of programs a locked-down role can run — everything else is simply unreachable.
@@ -105,6 +225,11 @@ public static class ShellTools
 			return new ToolResult(toolcallid, string.Empty, kScreenshotRefusal, 1, 0);
 		}
 
+		if (HasRecursiveGrep(command))
+		{
+			return new ToolResult(toolcallid, string.Empty, kRecursiveGrepRefusal, 1, 0);
+		}
+
 		ToolResult result     = await RunCountedAsync(toolcallid, command, timeoutSeconds, false, false, sessionId, cancellationToken);
 		string     sealedNote = await Sandbox.SealNewDotFoldersAsync(cancellationToken);
 		string     stdOut     = WithStillRunning(Sandbox.SteadyShellOutput(result.StdOut), sessionId);
@@ -134,6 +259,10 @@ public static class ShellTools
 		else if (RefusedInSeededRun(command))
 		{
 			result = new ToolResult(toolcallid, string.Empty, kScreenshotRefusal, 1, 0);
+		}
+		else if (HasRecursiveGrep(command))
+		{
+			result = new ToolResult(toolcallid, string.Empty, kRecursiveGrepRefusal, 1, 0);
 		}
 		else
 		{
@@ -235,6 +364,11 @@ public static class ShellTools
 		if (RefusedInSeededRun(command))
 		{
 			return new ToolResult(toolcallid, string.Empty, kScreenshotRefusal, 1, 0);
+		}
+
+		if (HasRecursiveGrep(command))
+		{
+			return new ToolResult(toolcallid, string.Empty, kRecursiveGrepRefusal, 1, 0);
 		}
 
 		bool       readOnlyUser = Sandbox.ReadOnlyShellAvailable;

@@ -113,8 +113,8 @@ internal static class SessionTreeLayer
 		return s;
 	}
 
-	// What F9 does to the whole tree: pause it while anything is still at work, and play it while anything is
-	// paused or has a turn left to send.
+	// What F9 does to the whole tree: pause it while anything is still at work (the agent interrupts what is in
+	// flight, killing a running command), and play it while anything is paused or has a turn left to send.
 	internal static PlayAction TreeAction(List<SessionDisplayInfo> sessions)
 	{
 		bool working  = false;
