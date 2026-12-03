@@ -1597,6 +1597,8 @@ public class SessionHandler
 			// appeared not to stop the agent — the park woke instantly on the stale permit and the
 			// turn resumed, until a second Escape found the semaphore empty and actually parked.
 			// A deletion also releases this wait; it must read as "do not resume", not as steering.
+			// A paused session (F9) waits on through whatever arrives — a job's notice, a delegate's report —
+			// until something unpauses it: the user's text, or play.
 			for (; ; )
 			{
 				await _activeSession.WaitForInputAsync(ct);
@@ -1605,7 +1607,7 @@ public class SessionHandler
 					break;
 				}
 
-				if (_activeSession.HasPending)
+				if (_activeSession.HasPending && !_activeSession.Paused)
 				{
 					resumed = true;
 					break;

@@ -1266,9 +1266,10 @@ public class AgentOrchestrator : ISessionOrchestrator
 	}
 
 	// Stops every agent now: the orchestrator, every session still working for a caller or waiting on one, and
-	// anything else mid-turn. A model reply streaming or a tool running is interrupted as /cancel does, so a
-	// stuck command is killed rather than waited out; resuming sends each conversation on from where it stopped.
-	// Background jobs keep running under their own limits. Finished sessions sitting idle are left alone.
+	// anything else mid-turn. A model reply streaming or a tool running is interrupted as /cancel does, and every
+	// process the session has running is killed, background jobs and leftovers included, so nothing stuck is
+	// waited out; resuming sends each conversation on from where it stopped, with a notice for each killed job.
+	// Finished sessions sitting idle are left alone.
 	private void PauseTree()
 	{
 		List<Session> all  = LiveSessions();
@@ -1279,6 +1280,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 			{
 				s.PauseSelf();
 				s.Interrupt();
+				SessionProcesses.KillAll(s.Id);
 			}
 		}
 	}

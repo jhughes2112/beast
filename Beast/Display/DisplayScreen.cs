@@ -166,6 +166,10 @@ public class DisplayScreen : IDisplay
 	// The screen row of the F10 panel's Pause/Play button, for clicks.
 	private int _treeButtonRow = -1;
 
+	// Until when a second Ctrl+C or Ctrl+D leaves although an agent is still at work; 0 when not armed.
+	private const int  ExitConfirmMs   = 3000;
+	private       long _exitArmedUntil = 0;
+
 	// A left press waits for its release: let go on the same cell it is a click, dragged to another cell it
 	// selects the rectangle between the two, which is copied as the plain text on screen when let go. The
 	// copied rectangle stays highlighted until the next press or key.
@@ -855,19 +859,25 @@ public class DisplayScreen : IDisplay
 	}
 
 	// Ctrl+C and Ctrl+D leave only while no agent is at work, so a stray press cannot drop a running session;
-	// /quit still leaves at once. While something works, the status line says how to stop it first.
+	// /quit still leaves at once. While something works, the status line says how to stop it first, and a
+	// second press within ExitConfirmMs leaves anyway, so an agent that will not stop can never trap the user.
 	private void RequestExitUnlessBusy()
 	{
 		bool busy;
+		bool confirmed;
 		lock (_consoleLock)
 		{
 			_followReadyTick = 0;
-			busy             = _agentBusy || SessionTreeLayer.TreeAction(_sessionList) == PlayAction.Pause;
+			// An agent loop at work, not the busy animation: that stays up while any process runs, and a
+			// leftover one (a build server lingering after dotnet build) must not keep the user from leaving.
+			busy            = SessionTreeLayer.TreeAction(_sessionList) == PlayAction.Pause;
+			confirmed       = Environment.TickCount64 < _exitArmedUntil;
+			_exitArmedUntil = busy && !confirmed ? Environment.TickCount64 + ExitConfirmMs : 0;
 		}
 
-		if (busy)
+		if (busy && !confirmed)
 		{
-			SetStatus("Agent is busy, stop it with F9");
+			SetStatus("Agent is busy, stop it with F9  (press again to exit anyway)");
 		}
 		else
 		{

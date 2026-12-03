@@ -535,6 +535,39 @@ public static class SessionProcesses
 		Report(sessionId);
 	}
 
+	// The user stopped the session's work (F9): everything running in its namespace is killed, the command in
+	// flight, background jobs and whatever earlier commands left behind alike. Unlike End the work goes on:
+	// each killed job still sends its notice, and the next command starts a fresh namespace.
+	public static void KillAll(string sessionId)
+	{
+		Holder? holder;
+		_gate.Wait();
+		try
+		{
+			_holders.Remove(sessionId, out holder);
+		}
+		finally
+		{
+			_gate.Release();
+		}
+
+		if (holder != null)
+		{
+			try
+			{
+				// The namespace's first process dying takes every other process in it down with it.
+				Process.GetProcessById(holder.InitPid).Kill();
+				holder.Unshare.WaitForExit(2000);
+			}
+			catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception)
+			{
+				// Already gone.
+			}
+			holder.Unshare.Dispose();
+		}
+		Report(sessionId);
+	}
+
 	// One short line saying what the session still has running, or "" when nothing is: its background jobs
 	// by number (the model was told each number with its command), and what earlier commands left behind
 	// by program name, as ps shows it, with repeats counted. Sorted, and nothing that varies run to run.
