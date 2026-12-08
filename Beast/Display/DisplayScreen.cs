@@ -346,14 +346,15 @@ public class DisplayScreen : IDisplay
 
 	private int _currentAnimationIndex = 0;
 
-	// An unattended run (beast -p): nobody is at the keyboard. Every key and mouse event is dropped but Ctrl+C,
-	// a question takes its default answer, and a host command HallMonitor was unsure about is refused.
-	private readonly bool _unattended;
-
-	public DisplayScreen(CollapseMode initialMode, bool unattended = false)
+	public DisplayScreen(CollapseMode initialMode)
 	{
-		_currentMode = initialMode;
-		_unattended  = unattended;
+		_currentMode  = initialMode;
+		Console.Title = "Beast";
+	}
+
+	public void SetTitleName(string name)
+	{
+		ConsoleChrome.Configure(name);
 	}
 
 	public void Attach(ConversationModel model)
@@ -639,11 +640,6 @@ public class DisplayScreen : IDisplay
 
 	public void AskChoice(string title, List<string> lines, List<string> labels, int defaultIndex, int escapeIndex, Action<int> onChoice)
 	{
-		if (_unattended)
-		{
-			onChoice(defaultIndex);
-			return;
-		}
 		List<ChoiceLine> text = new List<ChoiceLine>();
 		foreach (string line in lines)
 		{
@@ -673,17 +669,7 @@ public class DisplayScreen : IDisplay
 			System.Text.Json.Nodes.JsonNode? root = System.Text.Json.Nodes.JsonNode.Parse(json);
 			string kind = root?["kind"]?.GetValue<string>() ?? string.Empty;
 			string id   = root?["id"]?.GetValue<string>() ?? string.Empty;
-			if (kind == "host-ask" && id.Length > 0 && _unattended)
-			{
-				// Nobody to ask: No, which the model sees as a refusal and works around.
-				if (_sendAsync != null)
-				{
-					_ = _sendAsync($"/host-answer {id} no");
-				}
-
-				claimed = true;
-			}
-			else if (kind == "host-ask" && id.Length > 0)
+			if (kind == "host-ask" && id.Length > 0)
 			{
 				string           shell   = root?["shell"]?.GetValue<string>() ?? string.Empty;
 				string           command = root?["command"]?.GetValue<string>() ?? string.Empty;
@@ -1094,7 +1080,15 @@ public class DisplayScreen : IDisplay
 		}
 	}
 
-	public Task RunAsync(CancellationToken cancellationToken)
+	public void FollowConversation(string sessionId, int fromSlot) { }
+	public void OnCommitted       (string sessionId, string sessionName, int slot, FrameType type, string content) { }
+
+	public void OnIdle(List<string> sounds, bool allIdle)
+	{
+		Platform.Current.PlaySound(sounds);
+	}
+
+	public Task<int> RunAsync(CancellationToken cancellationToken)
 	{
 		_runCts         = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 		_baseStatusText = Path.GetFullPath(Directory.GetCurrentDirectory());
@@ -1150,7 +1144,7 @@ public class DisplayScreen : IDisplay
 			_bufferedOut.Dispose();
 			_bufferedOut = null;
 		}
-		return Task.CompletedTask;
+		return Task.FromResult(0);
 	}
 
 	// Emits the escape sequences that return the terminal to its normal state: disable mouse reporting,
@@ -2344,17 +2338,6 @@ public class DisplayScreen : IDisplay
 			}
 
 			ConsoleInputEvent inputEv = evOpt.Value;
-
-			// Unattended: nothing typed or clicked reaches the run, but Ctrl+C still stops it.
-			if (_unattended)
-			{
-				if (inputEv.Type == InputEventType.Key && inputEv.Key.Key == ConsoleKey.C && inputEv.Key.Modifiers.HasFlag(ConsoleModifiers.Control))
-				{
-					_requestExit?.Invoke();
-				}
-
-				continue;
-			}
 
 			if (inputEv.Type == InputEventType.MouseMove)
 			{

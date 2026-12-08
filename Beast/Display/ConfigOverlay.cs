@@ -1788,7 +1788,7 @@ internal class ConfigOverlay
 			if (node is JsonObject single)
 			{
 				array = new JsonArray();
-				array.Add(single);
+				array.Add((JsonNode)single);
 				ok = true;
 			}
 			else if (node is JsonArray list)
@@ -1873,7 +1873,7 @@ internal class ConfigOverlay
 			JsonArray modalities = new JsonArray();
 			foreach (string m in row.OvrModalities)
 			{
-				modalities.Add(m);
+				modalities.Add((JsonNode)JsonValue.Create(m));
 			}
 
 			entry["modalities"] = modalities;
@@ -1940,7 +1940,7 @@ internal class ConfigOverlay
 				continue;
 			}
 
-			models.Add(BuildEntry(row));
+			models.Add((JsonNode)BuildEntry(row));
 		}
 
 		JsonObject payload = new JsonObject

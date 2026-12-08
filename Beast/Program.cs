@@ -20,7 +20,6 @@ public class Program
 			_ignoreSuspend = PosixSignalRegistration.Create(PosixSignal.SIGTSTP, context => context.Cancel = true);
 		}
 
-		Console.Title         = "Beast";
 		List<string> switches = new List<string>();
 		string?      prompt   = null;
 
@@ -61,7 +60,12 @@ public class Program
 		// Second pass: check for switches that need special Beast-side handling.
 		bool showHelp      = switches.Contains("/help") || switches.Contains("/h");
 		bool runBeastTests = switches.Contains("/test");
-		bool verbose       = switches.Contains("/verbose");
+
+		// A prompt makes the run unattended (beast -p): no screen, no questions, and stdout holds only the answer,
+		// so a harness can read it. --verbose reports the whole run on stderr, and only then: on the TUI's
+		// screen it would scribble over the display.
+		bool unattended = prompt != null;
+		bool verbose    = unattended && switches.Contains("/verbose");
 
 		// --worktree <name> selects (or creates) the worktree without showing the menu. Beast-only.
 		string? worktreeArg = null;
@@ -74,12 +78,34 @@ public class Program
 			}
 		}
 
+		// --model <id> forces every run in this agent onto that model, with no fallback (the agent's /force-model),
+		// rather than switching the first conversation's model as a typed /model would.
+		string forcedModel = string.Empty;
+		foreach (string sw in switches)
+		{
+			if (sw.StartsWith("/model ", StringComparison.Ordinal))
+			{
+				forcedModel = sw.Substring("/model ".Length).Trim();
+			}
+		}
+
+		// /role is the TUI's model order editor; it means nothing on the command line.
+		foreach (string sw in switches)
+		{
+			if (sw == "/role" || sw.StartsWith("/role ", StringComparison.Ordinal))
+			{
+				Console.Error.WriteLine("--role is not a command-line option. Use --model <id> to run on one model.");
+				return 1;
+			}
+		}
+
 		// Agent receives all switches except Beast-only ones.
 		List<string> agentSwitches = new List<string>();
 		foreach (string sw in switches)
 		{
 			bool beastOnly = sw == "/help" || sw == "/h" || sw == "/verbose" || sw == "/debug"
-				|| sw == "/worktree" || sw.StartsWith("/worktree ", StringComparison.Ordinal);
+				|| sw == "/worktree" || sw.StartsWith("/worktree ", StringComparison.Ordinal)
+				|| sw == "/model" || sw.StartsWith("/model ", StringComparison.Ordinal);
 			if (!beastOnly)
 			{
 				agentSwitches.Add(sw);
@@ -105,23 +131,29 @@ public class Program
 			ConfigOverlayTests.Test(ctx);
 			TitleBarTests.Test(ctx);
 			VtKeysTests.Test(ctx);
+			ContainerCliTests.Test(ctx);
 			Console.WriteLine($"=== Beast Tests: {ctx.Passed} passed, {ctx.Failed} failed ===");
 			return ctx.Failed > 0 ? 1 : 0;
 		}
 
 		// The switches, then the prompt, go to the conversation the session shows first: the one last on screen.
-		// A prompt makes the run unattended: it shows everything as it happens, nobody is asked anything, and it
-		// ends by itself once nothing is left running.
-		bool         unattended = prompt != null;
-		List<string> messages   = new List<string>(agentSwitches);
+		// An unattended run ends by itself once nothing is left running.
+		List<string> messages = new List<string>(agentSwitches);
 		if (prompt != null)
 		{
 			messages.Add(prompt);
 		}
 
-		ClientLog    log         = new ClientLog(verbose);
-		CollapseMode initialMode = verbose || unattended ? CollapseMode.Verbose : CollapseMode.Minimized;
-		IDisplay     display     = new DisplayScreen(initialMode, unattended);
+		ClientLog log = new ClientLog(verbose);
+		IDisplay  display;
+		if (unattended)
+		{
+			display = new DisplayPrint(log);
+		}
+		else
+		{
+			display = new DisplayScreen(CollapseMode.Minimized);
+		}
 
 		// /debug — connect to an already-running agent on port 13131 (start Agent separately in VS).
 		bool useDebug = switches.Contains("/debug");
@@ -152,11 +184,12 @@ public class Program
 				return 1;
 			}
 
-			List<LaunchDocker.AgentContainer> agents = await LaunchDocker.ListAgentsAsync(AgentImage);
+			List<LaunchDocker.AgentContainer> agents = LaunchDocker.ListAgents(AgentImage);
 			(SessionRecord? chosen, string error)    = ResolveSession(cwd, worktreeArg, unattended, agents);
 			if (error.Length > 0)
 			{
-				LeaveMenuScreen();
+				// The session menu leaves its screen up for the launch to take over; the error prints on the normal screen.
+				display.RestoreTerminal();
 				Console.Error.WriteLine(error);
 				return 1;
 			}
@@ -166,11 +199,11 @@ public class Program
 			}
 
 			// The menu may have stopped or deleted containers; pair the session with its container as it is now.
-			agents = await LaunchDocker.ListAgentsAsync(AgentImage);
+			agents = LaunchDocker.ListAgents(AgentImage);
 			LaunchDocker.AgentContainer? existing = ContainerOf(chosen, agents);
 			if (existing != null && existing.Running)
 			{
-				LeaveMenuScreen();
+				display.RestoreTerminal();
 				Console.Error.WriteLine($"Session '{chosen.Describe()}' of {chosen.Folder} is busy: its agent (container {existing.Name}) is running for another Beast window. Close that window, or stop the agent from the session menu.");
 				return 1;
 			}
@@ -180,19 +213,11 @@ public class Program
 			agentContext = new LaunchDocker(AgentImage, log, chosen, existing);
 		}
 
-		await using BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, unattended);
+		await using BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, forcedModel, unattended);
 		return await app.Run();
 	}
 
 	private const string AgentImage = "beastagent";
-
-	// The session menu leaves its screen up for the launch to take over; an error after it prints on the
-	// normal screen instead. Harmless when the menu never showed.
-	private static void LeaveMenuScreen()
-	{
-		Console.Write("\x1b[?7h\x1b[?1049l");
-		Console.CursorVisible = true;
-	}
 
 	// Menu values for the rows that are not an existing session. The colons can never survive
 	// SanitizeWorktreeName, so they cannot collide with a typed session name.
@@ -364,7 +389,7 @@ public class Program
 	private static SelectMenu.Result ShowSessionMenu(string cwd, string repo, string image)
 	{
 		List<SessionRecord>               sessions = SessionStore.List();
-		List<LaunchDocker.AgentContainer> agents   = LaunchDocker.ListAgentsAsync(image).GetAwaiter().GetResult();
+		List<LaunchDocker.AgentContainer> agents   = LaunchDocker.ListAgents(image);
 		List<SelectMenu.Item>             items    = new List<SelectMenu.Item>();
 		int initial = -1;
 
@@ -470,7 +495,7 @@ public class Program
 		bool delete = key.Key == ConsoleKey.Delete;
 		if (key.Key == ConsoleKey.Enter || stop || delete)
 		{
-			List<LaunchDocker.AgentContainer> agents = LaunchDocker.ListAgentsAsync(image).GetAwaiter().GetResult();
+			List<LaunchDocker.AgentContainer> agents = LaunchDocker.ListAgents(image);
 			if (item.Tag is SessionRecord session)
 			{
 				LaunchDocker.AgentContainer? agent = ContainerOf(session, agents);
@@ -512,7 +537,7 @@ public class Program
 				}
 				else if (delete)
 				{
-					result = Outcome(LaunchDocker.RemoveStoppedAsync(now).GetAwaiter().GetResult(), $"Deleted container {now.Name}.", true);
+					result = Outcome(LaunchDocker.RemoveStopped(now), $"Deleted container {now.Name}.", true);
 				}
 				else
 				{
@@ -544,7 +569,7 @@ public class Program
 			if (SelectMenu.Ask("Stop agent", lines, new List<string> { "&Stop", "&Cancel" }, 1, 1) == 0)
 			{
 				SelectMenu.ShowStatus($"Stopping the agent of '{what}'…");
-				string error = LaunchDocker.StopAgentAsync(agent).GetAwaiter().GetResult();
+				string error = LaunchDocker.StopAgent(agent);
 				result       = Outcome(error, $"Stopped the agent of '{what}'.", false);
 				if (error.Length == 0)
 				{
@@ -594,11 +619,11 @@ public class Program
 			bool         all       = choice == cancel - 1;
 			if (agentOnly)
 			{
-				result = Outcome(LaunchDocker.RemoveStoppedAsync(agent!).GetAwaiter().GetResult(), $"Deleted the agent of '{session.Describe()}'; starting it makes a fresh one.", false);
+				result = Outcome(LaunchDocker.RemoveStopped(agent!), $"Deleted the agent of '{session.Describe()}'; starting it makes a fresh one.", false);
 			}
 			else if (all)
 			{
-				string error = agent != null ? LaunchDocker.RemoveStoppedAsync(agent).GetAwaiter().GetResult() : string.Empty;
+				string error = agent != null ? LaunchDocker.RemoveStopped(agent) : string.Empty;
 				string note  = string.Empty;
 				if (error.Length == 0 && !session.IsBare)
 				{
@@ -626,12 +651,15 @@ public class Program
 		Console.WriteLine("Options:");
 		Console.WriteLine("  <switch>          Any command switch, sent to the conversation that was last on screen");
 		Console.WriteLine("  -p <text>         Run unattended: everything after -p is the prompt, sent to the conversation last on screen in this");
-		Console.WriteLine("                    folder's most recent session. The whole run shows as it happens, unsure host commands are refused,");
-		Console.WriteLine("                    and Beast exits once nothing is left running, printing the last answer. Ctrl+C stops it.");
+		Console.WriteLine("                    folder's most recent session. No screen is drawn, unsure host commands are refused, and Beast exits");
+		Console.WriteLine("                    once nothing is left running. Stdout gets only that conversation's last answer; errors go to stderr");
+		Console.WriteLine("                    and the exit code is 1 when there is no answer. Ctrl+C stops it.");
+		Console.WriteLine("  --model <id>      Run every conversation, subagents included, on that model alone, whatever the roles say;");
+		Console.WriteLine("                    no fallback to another model, and /model cannot change it");
 		Console.WriteLine("  --worktree <name> Start (or make) that worktree session of this repository, without the menu; none for this folder's latest bare session");
 		Console.WriteLine("  --test            Run Beast transport tests locally");
 		Console.WriteLine("  --debug           Connect to an agent already running on port 13131 (for VS debugging).");
-		Console.WriteLine("  --verbose         Show diagnostic debug output from the Agent");
+		Console.WriteLine("  --verbose         With -p: report every conversation's messages on stderr as they arrive");
 		Console.WriteLine("  --help            Show this help");
 	}
 

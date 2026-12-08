@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -64,6 +65,8 @@ public class BeastApp : IAsyncDisposable
 	private readonly ClientLog      _log;
 	private readonly string         _agentName;
 	private readonly SessionRecord? _session;
+	// --model: the one model every conversation runs on, sent to the agent before anything else; empty when none.
+	private readonly string _forcedModel;
 	// beast -p: nobody is at the keyboard, and Beast quits once the prompt's work is done.
 	private readonly bool _unattended;
 	// Set when the session is finished (the agent's /finish, or Finish after the connection was lost); on
@@ -104,7 +107,7 @@ public class BeastApp : IAsyncDisposable
 	private readonly System.Collections.Concurrent.ConcurrentQueue<(FrameType Type, string SessionId, string Content)> _frameQueue
 		= new System.Collections.Concurrent.ConcurrentQueue<(FrameType, string, string)>();
 
-	public BeastApp(ILauncher agentContext, List<string> messages, IDisplay display, ClientLog log, string agentName, SessionRecord? session, bool unattended = false)
+	public BeastApp(ILauncher agentContext, List<string> messages, IDisplay display, ClientLog log, string agentName, SessionRecord? session, string forcedModel, bool unattended = false)
 	{
 		_unattended   = unattended;
 		_agentContext = agentContext;
@@ -113,6 +116,7 @@ public class BeastApp : IAsyncDisposable
 		_log          = log;
 		_agentName    = agentName;
 		_session      = session;
+		_forcedModel  = forcedModel;
 	}
 
 	// Leaving a worktree asks first: Finish runs /finish (which removes the worktree, its branch and the
@@ -296,7 +300,7 @@ public class BeastApp : IAsyncDisposable
 
 		// Put the worktree (or agent) name in the console tab title so multiple Beast tabs are
 		// distinguishable; the separator animates while the agent is busy.
-		ConsoleChrome.Configure(_session == null ? _agentName : !_session.IsBare ? _session.Worktree : _session.Name.Length > 0 ? $"{Path.GetFileName(_session.Folder)} {_session.Name}" : Path.GetFileName(_session.Folder));
+		_display.SetTitleName(_session == null ? _agentName : !_session.IsBare ? _session.Worktree : _session.Name.Length > 0 ? $"{Path.GetFileName(_session.Folder)} {_session.Name}" : Path.GetFileName(_session.Folder));
 
 		// Load settings to pick up the optional notification sound paths.
 		try
@@ -320,10 +324,25 @@ public class BeastApp : IAsyncDisposable
 
 			await SendHostShellsAsync();
 
+			// Before the command line's messages, which are sent only once the agent shows a conversation.
+			if (_forcedModel.Length > 0)
+			{
+				await _wsClient.SendAsync($"|/force-model {_forcedModel}", _cts.Token);
+			}
+
+			if (_unattended)
+			{
+				await _wsClient.SendAsync("|/unattended", _cts.Token);
+			}
+
+			// The setup is complete: the agent starts no session's turn before this, so even work a restored
+			// session still had out runs with the shells, the forced model and the run's mode in place.
+			await _wsClient.SendAsync("|/client-ready", _cts.Token);
+
 			_readCts  = new CancellationTokenSource();
 			_readTask = ReadLoop(_wsClient, _readCts.Token);
 
-			await _display.RunAsync(_cts.Token);
+			exitCode = await _display.RunAsync(_cts.Token);
 		}
 		catch (OperationCanceledException) when (_wsClient == null)
 		{
@@ -663,8 +682,18 @@ state.StatsContextTokens, state.StatsCachedTokens);
 			case FrameType.Completions:
 				try
 				{
-					string[]? completions = JsonSerializer.Deserialize<string[]>(content);
-					_display.SetCompletions(completions ?? Array.Empty<string>());
+					List<string> completions = new List<string>();
+					if (JsonNode.Parse(content) is JsonArray array)
+					{
+						foreach (JsonNode? item in array)
+						{
+							if (item != null)
+							{
+								completions.Add(item.GetValue<string>());
+							}
+						}
+					}
+					_display.SetCompletions(completions.ToArray());
 				}
 				catch
 				{
@@ -688,11 +717,14 @@ state.StatsContextTokens, state.StatsCachedTokens);
 					string focus = _session != null && _sessions.ContainsKey(_session.Focus) ? _session.Focus : sessionId;
 					SwitchActiveSession(focus);
 					_queuedSent = true;
-					_           = SendQueuedMessagesAsync(focus);
+					_display.FollowConversation(focus, EnsureSession(focus).NextIndex);
+					_ = SendQueuedMessagesAsync(focus);
 				}
 				else
 				{
+					// After the restore, an activated session is a compacted root's successor: the conversation goes on there.
 					SwitchActiveSession(sessionId);
+					_display.FollowConversation(sessionId, 0);
 				}
 				return;
 
@@ -789,14 +821,8 @@ state.StatsContextTokens, state.StatsCachedTokens);
 					}
 				}
 				// Content "subagent" marks a sub-session completion; it gets its own sound.
-				Platform.Current.PlaySound(content == "subagent" ? _subagentSounds : _idleSounds);
+				_display.OnIdle(content == "subagent" ? _subagentSounds : _idleSounds, _busySessions.Count == 0);
 				NotifySessionList();
-				// Unattended, the run is over when nothing is working any more.
-				if (_unattended && _busySessions.Count == 0)
-				{
-					RequestGracefulExit();
-				}
-
 				break;
 
 			case FrameType.Activity:
@@ -884,6 +910,7 @@ state.StatsContextTokens, state.StatsCachedTokens);
 				break;
 
 			case FrameType.User:
+				_display.OnCommitted(effectiveId, DisplayNameOf(effectiveId), session.NextIndex, type, content);
 				session.Model.Update(session.NextIndex++, FrameType.User, content);
 				break;
 
@@ -900,6 +927,7 @@ state.StatsContextTokens, state.StatsCachedTokens);
 				break;
 
 			case FrameType.ToolCall:
+				_display.OnCommitted(effectiveId, DisplayNameOf(effectiveId), session.NextIndex, type, content);
 				session.Model.Update(session.NextIndex++, FrameType.ToolCall, content);
 				break;
 
@@ -961,9 +989,17 @@ state.StatsContextTokens, state.StatsCachedTokens);
 				{
 					slotIndex = session.NextIndex++;
 				}
+
+				_display.OnCommitted(effectiveId, DisplayNameOf(effectiveId), slotIndex, type, content);
 				session.Model.Update(slotIndex, type, content);
 				break;
 		}
+	}
+
+	// The name the agent announced for a conversation, or its id until it has.
+	private string DisplayNameOf(string sessionId)
+	{
+		return _sessionDisplayNames.TryGetValue(sessionId, out string? announced) ? announced : sessionId;
 	}
 
 	// Retries WebSocket connection until success or cancellation, with 200ms delays.

@@ -3,7 +3,11 @@
 .beast/
 package-lock.json
 
+# Beastmaster builds on Obol, which is private; its sources stay on this machine.
+/Beastmaster/
+
 # Build results
+/build/
 *.exe
 *.dll
 # The beast / beast.exe executable the build scripts publish to bin/ is covered by [Bb]in/ below.

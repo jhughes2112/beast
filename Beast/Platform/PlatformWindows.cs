@@ -1,13 +1,24 @@
-using NAudio.Wave;
+using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using TextCopy;
 
 
 // Windows: the Win32 console for input (native mouse records, bracketed paste, VT keys), the Win32 clipboard
-// for files and screenshots, TextCopy for clipboard text, and NAudio for sounds.
+// for files and screenshots, TextCopy for clipboard text, and miniaudio (native/audio/beast_audio.c) for sounds.
 internal sealed class PlatformWindows : IPlatform
 {
+	// Serialises every call into beast_audio, which keeps no lock of its own.
+	private static readonly object SoundLock = new object();
+	private static          bool   _releasing;
+
+	[DllImport("beast_audio", CharSet = CharSet.Unicode)]
+	private static extern int beast_audio_play(string path);
+
+	[DllImport("beast_audio")]
+	private static extern int beast_audio_release_when_idle();
+
 	public void EnterTerminalModes()
 	{
 		WindowsConsole.EnableVirtualTerminal();
@@ -58,37 +69,51 @@ internal sealed class PlatformWindows : IPlatform
 		return ClipboardMedia.SaveImage(folder);
 	}
 
-	// Plays the first existing candidate via NAudio, which supports WAV, MP3, and most other formats.
-	// Playback is fire-and-forget on a threadpool thread; the player is disposed when playback stops.
-	// Errors are silently swallowed — a missing or unplayable file is not fatal.
+	// Plays the first existing candidate (WAV, MP3 or FLAC) and returns at once; miniaudio mixes it on its own
+	// thread. A missing or unplayable file is not fatal and plays nothing, as does a JIT run without beast_audio.dll.
 	public void PlaySound(IReadOnlyList<string> candidates)
 	{
 		string soundFile = SoundCandidates.FirstExisting(candidates);
-		if (soundFile.Length == 0)
+		if (soundFile.Length > 0)
 		{
-			return;
+			try
+			{
+				lock (SoundLock)
+				{
+					// A failed play may still have opened the device, so the release check runs either way.
+					beast_audio_play(soundFile);
+					if (!_releasing)
+					{
+						_releasing = true;
+						_          = ReleaseWhenIdleAsync();
+					}
+				}
+			}
+			catch (DllNotFoundException)
+			{
+			}
+			catch (EntryPointNotFoundException)
+			{
+			}
 		}
-
-		try
-		{
-			PlayFile(soundFile);
-		}
-		catch { }
 	}
 
-	// Separate and never inlined so that NAudio failing to load happens inside PlaySound's try: it loads when
-	// this method is compiled, and a beast.exe replaced by a rebuild while running can no longer supply it.
-	[MethodImpl(MethodImplOptions.NoInlining)]
-	private static void PlayFile(string soundFile)
+	// Closes the output device once every sound has finished, checking each second: an open stream keeps Windows
+	// from sleeping.
+	private static async Task ReleaseWhenIdleAsync()
 	{
-		AudioFileReader reader = new AudioFileReader(soundFile);
-		WaveOutEvent    output = new WaveOutEvent();
-		output.Init(reader);
-		output.PlaybackStopped += (s, e) =>
+		bool released = false;
+		while (!released)
 		{
-			output.Dispose();
-			reader.Dispose();
-		};
-		output.Play();
+			await Task.Delay(1000);
+			lock (SoundLock)
+			{
+				released = beast_audio_release_when_idle() != 0;
+				if (released)
+				{
+					_releasing = false;
+				}
+			}
+		}
 	}
 }

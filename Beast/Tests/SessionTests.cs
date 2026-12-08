@@ -105,7 +105,7 @@ public static class SessionTests
 			ctx.Assert(read != null && read.Name == "session-1" && read.Id == "two" && read.Dir == named.Dir && read.IsBare, "Bare sessions: the name is saved and read back");
 
 			Directory.CreateDirectory(unnamed.Dir);
-			File.WriteAllText(Path.Combine(unnamed.Dir, "session.json"), $"{{\"folder\":{System.Text.Json.JsonSerializer.Serialize(folder)},\"worktree\":\"\"}}");
+			File.WriteAllText(Path.Combine(unnamed.Dir, "session.json"), $"{{\"folder\":{System.Text.Json.Nodes.JsonValue.Create(folder).ToJsonString()},\"worktree\":\"\"}}");
 			SessionRecord? before = SessionStore.Read(unnamed.Dir);
 			ctx.Assert(before != null && before.Name.Length == 0 && before.IsBare, "Bare sessions: a record with no name still reads");
 		}

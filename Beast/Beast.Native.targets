@@ -1,0 +1,39 @@
+<Project>
+
+  <!-- Beast's native code (native/audio, Windows only), modelled on Obol.Native.targets:
+       - native/build-native.bat compiles it with MSVC when a source or the script is newer than the outputs, into the
+         repo's build/bin/native/win-x64/<configuration>/: beast_audio.lib and beast_audio.dll.
+       - JIT runs (dotnet build, the debugger) load beast_audio.dll, copied beside the output.
+       - A Native AOT publish links beast_audio.lib into beast.exe (DirectPInvoke plus NativeLibrary) and ships no DLL.
+       macOS and Linux have no native code: they play sounds with the system's player programs. -->
+
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <BeastNativeConfiguration>Release</BeastNativeConfiguration>
+    <BeastNativeConfiguration Condition="'$(Configuration)' == 'Debug'">Debug</BeastNativeConfiguration>
+    <BeastNativeDir>$(MSBuildThisFileDirectory)../build/bin/native/win-x64/$(BeastNativeConfiguration)/</BeastNativeDir>
+    <_BeastNativePublish>PreserveNewest</_BeastNativePublish>
+    <_BeastNativePublish Condition="'$(PublishAot)' == 'true'">Never</_BeastNativePublish>
+  </PropertyGroup>
+
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <BeastNativeSource Include="$(MSBuildThisFileDirectory)native/audio/**;$(MSBuildThisFileDirectory)native/build-native.bat" />
+    <BeastNativeShared Include="$(BeastNativeDir)beast_audio.dll" />
+    <BeastNativeStatic Include="$(BeastNativeDir)beast_audio.lib" />
+    <None Include="@(BeastNativeShared)" Link="%(Filename)%(Extension)" Visible="false"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="$(_BeastNativePublish)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('Windows')) And '$(PublishAot)' == 'true' And '$(RuntimeIdentifier)' == 'win-x64'">
+    <NativeLibrary Include="@(BeastNativeStatic)" />
+    <DirectPInvoke Include="beast_audio" />
+  </ItemGroup>
+
+  <Target Name="BeastBuildNatives" BeforeTargets="BeforeBuild"
+          Condition="$([MSBuild]::IsOSPlatform('Windows')) And '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(BeastNativeSource)" Outputs="@(BeastNativeShared);@(BeastNativeStatic)">
+    <Exec Command="call &quot;$(MSBuildThisFileDirectory)native\build-native.bat&quot; $(BeastNativeConfiguration)" />
+    <!-- A rebuild leaves files MSBuild already saw as up to date; touch them so the next build skips this step. -->
+    <Touch Files="@(BeastNativeShared);@(BeastNativeStatic)" />
+  </Target>
+
+</Project>

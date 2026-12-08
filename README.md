@@ -19,7 +19,7 @@ Each Beast instance run manages a workflow of LLM agents **sandboxed in Docker**
 4. cd /wherever/you/want/to/work
 5. beast
  
-Notes: The build process itself runs inside a docker image and outputs the executable right next to the build script, super easy. (Don't run `build-all.bat`, that produces Beast for every OS/CPU combination, so it's just for testing and takes a long time.)
+Notes: The build makes a native executable for the machine it runs on, in `bin/` next to the build script. Windows needs the .NET 10 SDK and the Visual Studio C++ build tools; macOS needs the .NET 10 SDK and the Xcode command-line tools (`xcode-select --install`); Linux builds inside a Docker container and needs nothing else. On a Mac, Podman works in place of Docker Desktop.
 
 First launch will open the config picker automatically. Use /config to get back there later.
 
@@ -50,7 +50,6 @@ First launch will open the config picker automatically. Use /config to get back 
 - **A seed per turn** — a seeded run adds one to the seed for each model reply already in the conversation. With one seed on every request, a run that copied one turn into its context repeated it 27 times
 - **Steadier `curl` output** — per-request headers like `age` and `cf-ray` are removed from HTTP responses in seeded runs, because they differ on every request and pushed runs apart
 - **Output ask retries** — a server that refuses a request only because Beast asked for too much output now gets a smaller ask, even if it refuses mid-stream. These used to look like a full context, which stalled small conversations
-- **`tools/probe_determinism.py`** — tests whether a chat completions endpoint gives repeatable output, and which situations break it
 
 ---
 
@@ -205,35 +204,6 @@ If a run repeats exactly, you can change one thing, a prompt, a tool, a model se
 - tells the model what has to stay the same on every run
 - makes `fetch_url` purely mechanical: what it returns depends only on what was downloaded
 - adds one to the seed for each model reply already in the conversation, so no two turns share their random draws. One seed on every request made a copied turn come out the same again and again, and the run looped
-
-None of this helps if the inference engine itself doesn't repeat, and a seed alone doesn't prove it does. Some engines repeat a request sent alone, then give different output when another request overlaps it.
-
-### Checking an endpoint
-
-`tools/probe_determinism.py` tests any chat completions endpoint. It's a single file that needs only Python 3, and it doesn't use Beast. Give it the URL, the API key (or `none`) and the model:
-
-```bash
-python3 tools/probe_determinism.py http://localhost:8080/v1 none my-model --quick
-python3 tools/probe_determinism.py https://api.example.com/v1 "$API_KEY" my-model
-```
-
-Each detector tests one cause: run-to-run repeats, seeds, cache state, batch size, requests joining or leaving partway through, arrival order, logprobs and vision. Greedy requests rule out sampling, each detector first checks that its plain request repeats, and overlap is confirmed from stream timing. It's based on [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/).
-
-| Verdict | Meaning |
-|---|---|
-| `HOLDS` | The situation happened and the output didn't change. That means no evidence of this cause, not proof it's absent |
-| `BREAKS` | The plain request repeated, and this situation changed the output |
-| `DRIFT` | The text matched, but the logprobs moved |
-| `NOISY` | The plain request didn't repeat, so this cause can't be isolated |
-| `NOT_REACHED` | The situation never happened, for example because requests queued instead of overlapping |
-| `ERROR`, `SKIP` | A request failed, or the endpoint lacks what the detector needs |
-
-A summary prints as it runs, and the full results go in a `determinism` folder in the current directory (`--out` changes it). `--list` shows every detector.
-
-- **Keep the endpoint idle.** Other clients change the batches, and the probe can't see them.
-- **It sends a lot of requests.** On a paid API, that costs real money.
-- **`--quick` shows where to look, it isn't a verdict.** Rare differences need more tries, so raise `--rounds` when the answer matters.
-- **The first request after a load isn't tested.** The chat completions API has no way to unload a model.
 
 ---
 

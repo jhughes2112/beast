@@ -1,8 +1,9 @@
 @echo off
 REM Beast Build Script (Windows)
-REM Builds beast as a self-contained single-file executable for this machine's CPU, and the Agent as a
-REM Docker image (beastagent) for the Docker VM's CPU. build.sh is the macOS/Linux equivalent;
-REM build-all.bat builds every platform.
+REM Builds beast as a Native AOT executable for this machine (Windows, this CPU), and the Agent as a Docker
+REM image (beastagent) for the Docker VM's CPU. build.sh is the macOS/Linux equivalent. Each OS builds its own
+REM beast: Native AOT cannot cross operating systems. Needs the .NET 10 SDK and the Visual Studio C++ build
+REM tools (the AOT linker, and MSVC for Beast's native audio library), plus Docker.
 
 setlocal EnableDelayedExpansion
 pushd "%~dp0"
@@ -24,6 +25,14 @@ echo Docker version:
 docker --version
 echo.
 
+REM Check for the .NET SDK
+dotnet --version >nul 2>&1
+if %ERRORLEVEL% neq 0 (
+    echo ERROR: .NET SDK not found. Please install the .NET 10 SDK.
+    popd
+    exit /b 1
+)
+
 REM Runtime identifier for this machine. PROCESSOR_ARCHITEW6432 holds the real CPU when this script runs
 REM in an emulated cmd on a 64-bit host.
 set HOST_ARCH=%PROCESSOR_ARCHITECTURE%
@@ -37,16 +46,18 @@ if "%BEAST_RID%"=="" (
     exit /b 1
 )
 
-REM Publish beast inside the .NET SDK container; the source tree is bind-mounted at /src and
-REM Beast/publish.sh does the work. The local NuGet package cache is mounted to avoid redundant downloads.
-REM Pulling first keeps the SDK, and so the compiler and runtime, on the latest .NET 10 patch.
-echo Building beast for %BEAST_RID% inside Docker (mcr.microsoft.com/dotnet/sdk:10.0)...
-docker run --pull always --rm -v "%CD%:/src" -v "%USERPROFILE%/.nuget/packages:/root/.nuget/packages" mcr.microsoft.com/dotnet/sdk:10.0 sh /src/Beast/publish.sh %BEAST_RID%
+REM Publish beast on this machine; Beast.csproj makes every publish Native AOT, and Beast.Native.targets builds
+REM and links the native audio library. Only beast.exe is kept: AOT links everything into it.
+echo Building beast for %BEAST_RID% (Native AOT)...
+dotnet publish Beast\Beast.csproj -c Release -r %BEAST_RID% -o build\publish\%BEAST_RID%
 if %ERRORLEVEL% neq 0 (
-    echo ERROR: Docker build failed
+    echo ERROR: beast publish failed
     popd
     exit /b 1
 )
+if not exist bin mkdir bin
+copy /y build\publish\%BEAST_RID%\beast.exe bin\beast.exe >nul
+echo   -^> bin\beast.exe (%BEAST_RID%)
 echo.
 
 REM Install to %USERPROFILE%\.local\bin, where Claude Code's installer also puts claude, so it is usually on

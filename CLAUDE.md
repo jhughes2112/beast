@@ -11,19 +11,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Build Commands
 
 ```bat
-# Full build for this machine: beast (self-contained single file for the host OS/CPU) + beastagent Docker
-# image (for the Docker VM's CPU). Output: bin/beast.exe (Windows) or bin/beast, installed to ~/.local/bin
-build.bat          # Windows
-./build.sh         # macOS / Linux
+# Full build for this machine only: beast (Native AOT for the host OS/CPU) + beastagent image (for the
+# container VM's CPU). Output: bin/beast.exe (Windows) or bin/beast, installed to ~/.local/bin
+build.bat          # Windows: publishes on the host (.NET 10 SDK + Visual Studio C++ build tools)
+./build.sh         # macOS: publishes on the host (.NET 10 SDK + Xcode CLT); Linux: Beast/publish.sh in the SDK container
 
-# Every platform (win/linux/osx x x64/arm64) plus beastagent:linux-amd64 and :linux-arm64 images, for testing
-build-all.bat
+# Native AOT cannot cross operating systems, so each OS builds its own beast. Debug builds stay JIT.
+# Beast/native holds Beast's only native code (Windows audio, miniaudio); Beast.Native.targets builds it with MSVC.
 
-# All three run Beast/publish.sh inside the mcr.microsoft.com/dotnet/sdk:10.0 container, which can
-# publish beast for any OS/CPU; the host scripts only detect the runtime identifier.
-
-# Build only Beast CLI (self-contained exe)
-dotnet publish Beast\Beast.csproj -c Release -r win-x64 --self-contained -o build\bin\release\beast-win-x64
+# Build only Beast CLI (Native AOT exe)
+dotnet publish Beast\Beast.csproj -c Release -r win-x64 -o build\publish\win-x64
 
 # Build and run Agent directly (without Docker, for debugging)
 dotnet run --project Agent\Agent.csproj -- --debug

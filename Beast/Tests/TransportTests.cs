@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -44,9 +43,14 @@ file sealed class NullDisplay : IDisplay
 		return false;
 	}
 
-	public Task RunAsync(CancellationToken cancellationToken)
+	public void SetTitleName      (string name)                    { }
+	public void FollowConversation(string sessionId, int fromSlot) { }
+	public void OnCommitted       (string sessionId, string sessionName, int slot, FrameType type, string content) { }
+	public void OnIdle            (List<string> sounds, bool allIdle) { }
+
+	public Task<int> RunAsync(CancellationToken cancellationToken)
 	{
-		return Task.CompletedTask;
+		return Task.FromResult(0);
 	}
 
 	public void RestoreTerminal() { }
@@ -83,7 +87,7 @@ public static class TransportTests
 	private static void TestBusyLabelIsSteady(TestContext ctx)
 	{
 		NullDisplay display = new NullDisplay();
-		BeastApp    app     = new BeastApp(new LaunchDebug(), new List<string>(), display, new ClientLog(false), "beast_test", null);
+		BeastApp    app     = new BeastApp(new LaunchDebug(), new List<string>(), display, new ClientLog(false), "beast_test", null, "");
 		ProcessFrame(app, FrameType.Output, "A", "hello");
 
 		ProcessFrame(app,        FrameType.Busy, "A",        string.Empty);
@@ -114,7 +118,7 @@ public static class TransportTests
 	private static void TestStreamSurvivesSessionSwitch(TestContext ctx)
 	{
 		NullDisplay display = new NullDisplay();
-		BeastApp    app     = new BeastApp(new LaunchDebug(), new List<string>(), display, new ClientLog(false), "beast_test", null);
+		BeastApp    app     = new BeastApp(new LaunchDebug(), new List<string>(), display, new ClientLog(false), "beast_test", null, "");
 
 		ProcessFrame(app,      FrameType.Output, "A",            "hello");
 		ProcessFrame(app, FrameType.StreamStart, "A", StreamTag.Thinking);
@@ -315,14 +319,13 @@ public static class TransportTests
 			return null;
 		}
 
-		PropertyInfo? prop = state.GetType().GetProperty("Model");
-		return (ConversationModel?)prop?.GetValue(state);
+		return state is BeastApp.SessionState session ? session.Model : null;
 	}
 
 	private static void TestAgentTransportProcessing(TestContext ctx)
 	{
 		const string SID = "test-session";
-		BeastApp app = new BeastApp(new LaunchDebug(), new List<string>(), new NullDisplay(), new ClientLog(false), "beast_test", null);
+		BeastApp app = new BeastApp(new LaunchDebug(), new List<string>(), new NullDisplay(), new ClientLog(false), "beast_test", null, "");
 
 		// Simulate a Status frame arriving — should not add to any session model.
 		ProcessFrame(app, FrameType.Status, "", "Agent ready");

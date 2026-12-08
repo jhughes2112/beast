@@ -45,6 +45,14 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// Runs host_command on the user's machine through the client, after HallMonitor's judgment.
 	private HostCommands? _hostCommands;
 
+	// Set by the client's /unattended (beast -p): nobody watches the session list, so roots are not named.
+	private volatile bool _unattended;
+
+	// Completed by the client's /client-ready, which follows the setup it sends on connecting (/host-shells,
+	// /force-model, /unattended). No handler starts before it: a session restored with work still out would
+	// otherwise run its first turn without that setup, on a model --model ruled out.
+	private readonly TaskCompletionSource _clientReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
 	public HostCommands? HostCommands
 	{
 		get
@@ -407,7 +415,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		}
 		else
 		{
-			bool naming                    = parent.AwaitsName;
+			bool naming                    = parent.AwaitsName && !_unattended;
 			(Session? child, string error) = CreateChild(parent, role, $"{role.Name} {name}", prompt, maxWorkTurns, false);
 			if (child == null)
 			{
@@ -691,6 +699,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		{
 			try
 			{
+				await _clientReady.Task.WaitAsync(_cancellationTokenSource.Token);
 				await handler.RunAsync(_registry, _roleService, _settings, _transport, this, replayOnStart: false, _cancellationTokenSource.Token);
 			}
 			catch (OperationCanceledException)
@@ -867,6 +876,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		SessionHandler handler = new SessionHandler(initial);
 		if (initial.TryAttachHandler())
 		{
+			await _clientReady.Task.WaitAsync(ct);
 			await handler.RunAsync(_registry, _roleService, _settings, _transport, this, replayOnStart: false, ct);
 		}
 	}
@@ -1154,7 +1164,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// and never reaches the agent, which presents as a silent hang.
 	public static readonly HashSet<string> GlobalCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 	{
-		"quit", "finish", "reload", "help", "delete-session", "test", "clear",
+		"quit", "finish", "reload", "help", "delete-session", "test", "clear", "force-model", "unattended", "client-ready",
 		"config-endpoints", "config-catalog", "config-apply", "config-test", "config-search-apply", "config-endpoint-move", "config-hallmonitor",
 		"config-roles", "config-role-apply"
 	};
@@ -2182,6 +2192,21 @@ public class AgentOrchestrator : ISessionOrchestrator
 				break;
 			case "reload":
 				await ReloadConfigurationAsync(sessionId, ct);
+				break;
+			case "force-model":
+				// Beast's --model, sent before anything else: every text role runs on this model alone. An id no
+				// endpoint serves is kept all the same, so the run fails rather than falls back.
+				if (spaceIdx >= 0)
+				{
+					_roleService.ForceModel(trimmed.Substring(spaceIdx + 1).Trim());
+				}
+
+				break;
+			case "unattended":
+				_unattended = true;
+				break;
+			case "client-ready":
+				_clientReady.TrySetResult();
 				break;
 			case "config-endpoints":
 				HandleConfigEndpoints(sessionId);

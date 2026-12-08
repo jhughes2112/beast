@@ -52,6 +52,9 @@ public class RoleService
 	private readonly string _sessionOrderPath;
 	private          Dictionary<string, List<string>> _sessionOrder;
 
+	// The one model every text role uses, set by Beast's --model (see ForceModel); empty when none is forced.
+	private string _forcedModel = string.Empty;
+
 	public RoleService(string workDir) : this(workDir, string.Empty)
 	{
 	}
@@ -102,6 +105,41 @@ public class RoleService
 			ordered[name] = _sessionOrder.TryGetValue(name, out List<string>? first) ? role.WithModels(Prioritized(role.Models, first)) : role;
 		}
 		return ordered;
+	}
+
+	// The role set as it is published: this session's order, then the forced model, if any.
+	private Dictionary<string, Role> Published(Dictionary<string, Role> roles)
+	{
+		Dictionary<string, Role> ordered = WithSessionOrder(roles);
+		Dictionary<string, Role> result  = ordered;
+		if (_forcedModel.Length > 0)
+		{
+			result = new Dictionary<string, Role>(StringComparer.OrdinalIgnoreCase);
+			foreach ((string name, Role role) in ordered)
+			{
+				bool text    = string.Equals(role.Produces, OutputModality.Text, StringComparison.OrdinalIgnoreCase);
+				result[name] = text && IsListed(role) ? role.WithModels(new List<string> { _forcedModel }) : role;
+			}
+		}
+
+		return result;
+	}
+
+	// Beast's --model: from now on every role that writes text has that one model and no other, whatever the
+	// roles.json files say, so nothing can fall back to another. A role with no models of its own takes the
+	// Summarizer's, so it is forced too. Roles answered by other kinds of model (decisions) keep their own.
+	public void ForceModel(string modelId)
+	{
+		_forcedModel = modelId;
+		Roles        = Published(Roles);
+	}
+
+	public string ForcedModel
+	{
+		get
+		{
+			return _forcedModel;
+		}
 	}
 
 	private static List<string> Prioritized(List<string> models, List<string> first)
@@ -235,7 +273,7 @@ public class RoleService
 		}
 
 		// The session's order again, now that '*' has become real models it can put first.
-		Roles = WithSessionOrder(updated);
+		Roles = Published(updated);
 	}
 
 	// Names of the Subagent-kind roles — the only roles the subagent tool may target and the only
@@ -309,7 +347,7 @@ public class RoleService
 
 		// Published as a single reference swap: a reader racing a reload sees the complete old set
 		// or the complete new one, never a half-filled dictionary mid-rebuild.
-		Roles = WithSessionOrder(fresh);
+		Roles = Published(fresh);
 	}
 
 	// Sets one role's model order for this session (see _sessionOrder) and reloads. The roles.json files are

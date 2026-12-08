@@ -1,5 +1,3 @@
-using Docker.DotNet;
-using Docker.DotNet.Models;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -9,15 +7,15 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
-// Launches and manages an Agent Docker container.
+// Launches and manages an Agent container through the docker or podman CLI (ContainerCli).
 // Implements IAgentContext so BeastApp can swap it for NativeContext.
 public class LaunchDocker : ILauncher
 {
 	private readonly string          _image;
-	private readonly DockerClient    _dockerClient;
 	private readonly ClientLog       _log;
 	private readonly SessionRecord   _session;
 	private readonly AgentContainer? _existing;
@@ -49,14 +47,120 @@ public class LaunchDocker : ILauncher
 		}
 	}
 
+	// One container as `container inspect` prints it, in the fields beast reads. Docker and Podman print the
+	// same names for these.
+	internal sealed class ContainerState
+	{
+		public readonly string                     Id;
+		public readonly string                     Name;
+		public readonly Dictionary<string, string> Labels;
+		public readonly bool                       Running;
+		public readonly string                     Image;
+		public readonly int                        AgentPort;
+
+		private ContainerState(string id, string name, Dictionary<string, string> labels, bool running, string image, int agentPort)
+		{
+			Id        = id;
+			Name      = name;
+			Labels    = labels;
+			Running   = running;
+			Image     = image;
+			AgentPort = agentPort;
+		}
+
+		public static ContainerState From(JsonElement item)
+		{
+			Dictionary<string, string> labels = new Dictionary<string, string>(StringComparer.Ordinal);
+			if (item.TryGetProperty("Config", out JsonElement config) && config.ValueKind == JsonValueKind.Object
+				&& config.TryGetProperty("Labels", out JsonElement found) && found.ValueKind == JsonValueKind.Object)
+			{
+				foreach (JsonProperty label in found.EnumerateObject())
+				{
+					labels[label.Name] = label.Value.ValueKind == JsonValueKind.String ? label.Value.GetString() ?? string.Empty : string.Empty;
+				}
+			}
+
+			bool running = item.TryGetProperty("State", out JsonElement state) && state.ValueKind == JsonValueKind.Object
+				&& state.TryGetProperty("Running", out JsonElement flag) && flag.ValueKind == JsonValueKind.True;
+
+			return new ContainerState(Text(item, "Id"), Text(item, "Name").TrimStart('/'), labels, running, Text(item, "Image"), PublishedAgentPort(item));
+		}
+
+		// The host port the agent's 13131 is published on; 0 when it has none (a stopped container has none).
+		private static int PublishedAgentPort(JsonElement item)
+		{
+			int port = 0;
+			if (item.TryGetProperty("NetworkSettings", out JsonElement network) && network.ValueKind == JsonValueKind.Object
+				&& network.TryGetProperty("Ports", out JsonElement ports) && ports.ValueKind == JsonValueKind.Object
+				&& ports.TryGetProperty("13131/tcp", out JsonElement bindings) && bindings.ValueKind == JsonValueKind.Array)
+			{
+				foreach (JsonElement binding in bindings.EnumerateArray())
+				{
+					if (port == 0)
+					{
+						int.TryParse(Text(binding, "HostPort"), out port);
+					}
+				}
+			}
+			return port;
+		}
+	}
+
+	// A string property, or empty when it is missing or not a string.
+	private static string Text(JsonElement item, string name)
+	{
+		string text = string.Empty;
+		if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String)
+		{
+			text = value.GetString() ?? string.Empty;
+		}
+		return text;
+	}
+
+	// The containers `container inspect` printed. It exits non-zero when one id is gone but still prints the
+	// others, so its exit code is not read.
+	internal static List<ContainerState> ParseInspect(string stdout)
+	{
+		List<ContainerState> states = new List<ContainerState>();
+		string               json   = stdout.Trim();
+		if (json.StartsWith('['))
+		{
+			using JsonDocument doc = JsonDocument.Parse(json);
+			foreach (JsonElement item in doc.RootElement.EnumerateArray())
+			{
+				states.Add(ContainerState.From(item));
+			}
+		}
+		return states;
+	}
+
+	// Every container among ids that still exists.
+	private static List<ContainerState> Inspect(List<string> ids)
+	{
+		List<ContainerState> states = new List<ContainerState>();
+		if (ids.Count > 0)
+		{
+			List<string> args = new List<string> { "container", "inspect" };
+			args.AddRange(ids);
+			states = ParseInspect(ContainerCli.Run(args).StdOut);
+		}
+		return states;
+	}
+
+	private static async Task<ContainerState?> InspectAsync(string id, CancellationToken cancellationToken)
+	{
+		(_, string stdout, _)       = await ContainerCli.RunAsync(new List<string> { "container", "inspect", id }, cancellationToken);
+		List<ContainerState> states = ParseInspect(stdout);
+		return states.Count > 0 ? states[0] : null;
+	}
+
 	// existing: the session's container, to start again; null to create one.
 	public LaunchDocker(string image, ClientLog log, SessionRecord session, AgentContainer? existing)
 	{
-		_image        = image;
-		_log          = log;
-		_session      = session;
-		_existing     = existing;
-		_dockerClient = DockerEndpoint.CreateClient();
+		_image    = image;
+		_log      = log;
+		_session  = session;
+		_existing = existing;
 	}
 
 	public int HostPort
@@ -68,46 +172,39 @@ public class LaunchDocker : ILauncher
 	}
 
 	// Every Beast agent container on this machine: those labelled with a session, and older ones (the
-	// previous folder label, or an unlabelled beast_* name). Best effort: Docker unreachable reads as none.
-	public static async Task<List<AgentContainer>> ListAgentsAsync(string image)
+	// previous folder label, or an unlabelled beast_* name). Best effort: the runtime unreachable reads as none.
+	public static List<AgentContainer> ListAgents(string image)
 	{
-		List<AgentContainer> agents = new List<AgentContainer>();
-		try
-		{
-			using DockerClient client = DockerEndpoint.CreateClient();
-			string current            = string.Empty;
-			try
-			{
-				ImageInspectResponse img = await client.Images.InspectImageAsync(image);
-				current                  = img.ID;
-			}
-			catch (DockerImageNotFoundException)
-			{
-			}
+		List<AgentContainer> agents        = new List<AgentContainer>();
+		(int imageExit, string imageId, _) = ContainerCli.Run(new List<string> { "image", "inspect", "--format", "{{.Id}}", image });
+		string current                     = imageExit == 0 ? imageId.Trim() : string.Empty;
 
-			IList<ContainerListResponse> containers = await client.Containers.ListContainersAsync(new ContainersListParameters { All = true });
-			foreach (ContainerListResponse container in containers)
+		(int listExit, string listed, _) = ContainerCli.Run(new List<string> { "ps", "--all", "--quiet", "--no-trunc" });
+		List<string> ids                 = new List<string>();
+		if (listExit == 0)
+		{
+			foreach (string line in listed.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
 			{
-				string  name      = container.Names.Count > 0 ? container.Names[0].TrimStart('/') : string.Empty;
-				string? sessionId = null;
-				bool    labelled  = container.Labels != null && container.Labels.TryGetValue(SessionLabel, out sessionId);
-				bool    older     = container.Labels != null && container.Labels.ContainsKey(OldFolderLabel);
-				if (labelled || older || name.StartsWith("beast_", StringComparison.Ordinal))
-				{
-					agents.Add(new AgentContainer(container.ID, name, labelled ? sessionId ?? string.Empty : string.Empty,
-						string.Equals(container.State, "running", StringComparison.OrdinalIgnoreCase), current.Length > 0 && container.ImageID == current));
-				}
+				ids.Add(line);
 			}
 		}
-		catch (Exception)
+
+		foreach (ContainerState container in Inspect(ids))
 		{
+			bool labelled = container.Labels.TryGetValue(SessionLabel, out string? sessionId);
+			bool older    = container.Labels.ContainsKey(OldFolderLabel);
+			if (labelled || older || container.Name.StartsWith("beast_", StringComparison.Ordinal))
+			{
+				agents.Add(new AgentContainer(container.Id, container.Name, labelled ? sessionId ?? string.Empty : string.Empty,
+					container.Running, current.Length > 0 && container.Image == current));
+			}
 		}
 		return agents;
 	}
 
 	// Deletes a stopped agent container. Nothing of the user's is in it (the workspace, the worktree and the
 	// session's conversations are host folders); only what was installed inside goes. Returns why not, or empty.
-	public static async Task<string> RemoveStoppedAsync(AgentContainer agent)
+	public static string RemoveStopped(AgentContainer agent)
 	{
 		string error = string.Empty;
 		if (agent.Running)
@@ -116,14 +213,10 @@ public class LaunchDocker : ILauncher
 		}
 		else
 		{
-			try
+			(int exitCode, _, string stderr) = ContainerCli.Run(new List<string> { "rm", agent.Id });
+			if (exitCode != 0)
 			{
-				using DockerClient client = DockerEndpoint.CreateClient();
-				await client.Containers.RemoveContainerAsync(agent.Id, new ContainerRemoveParameters());
-			}
-			catch (Exception ex)
-			{
-				error = ex.Message;
+				error = stderr.Trim();
 			}
 		}
 		return error;
@@ -131,17 +224,13 @@ public class LaunchDocker : ILauncher
 
 	// Stops a running agent container. The Beast window connected to it loses its connection. Returns why
 	// it could not, or empty.
-	public static async Task<string> StopAgentAsync(AgentContainer agent)
+	public static string StopAgent(AgentContainer agent)
 	{
-		string error = string.Empty;
-		try
+		string error                     = string.Empty;
+		(int exitCode, _, string stderr) = ContainerCli.Run(new List<string> { "stop", "-t", "10", agent.Id });
+		if (exitCode != 0)
 		{
-			using DockerClient client = DockerEndpoint.CreateClient();
-			await client.Containers.StopContainerAsync(agent.Id, new ContainerStopParameters { WaitBeforeKillSeconds = 10 });
-		}
-		catch (Exception ex)
-		{
-			error = ex.Message;
+			error = stderr.Trim();
 		}
 		return error;
 	}
@@ -160,7 +249,7 @@ public class LaunchDocker : ILauncher
 		{
 			if (_existing != null)
 			{
-				await _dockerClient.Containers.RemoveContainerAsync(_existing.Id, new ContainerRemoveParameters { Force = true }, cancellationToken);
+				await ContainerCli.RunCheckedAsync(new List<string> { "rm", "--force", _existing.Id }, cancellationToken);
 			}
 
 			port = await CreateAsync(name, cancellationToken);
@@ -232,7 +321,7 @@ public class LaunchDocker : ILauncher
 	private async Task<int> ResumeAsync(AgentContainer existing, CancellationToken cancellationToken)
 	{
 		_containerId = existing.Id;
-		await _dockerClient.Containers.StartContainerAsync(existing.Id, new ContainerStartParameters(), cancellationToken);
+		await ContainerCli.RunCheckedAsync(new List<string> { "start", existing.Id }, cancellationToken);
 
 		_hostPort = await PublishedPortAsync(existing.Id, cancellationToken);
 		_log.Verbose($"[docker] Started container {existing.Id} again on host port {_hostPort}");
@@ -243,18 +332,8 @@ public class LaunchDocker : ILauncher
 	// (and picks again on every start), so two sessions launched together can never claim the same port.
 	private async Task<int> PublishedPortAsync(string containerId, CancellationToken cancellationToken)
 	{
-		ContainerInspectResponse info = await _dockerClient.Containers.InspectContainerAsync(containerId, cancellationToken);
-		int                      port = 0;
-		if (info.NetworkSettings?.Ports != null && info.NetworkSettings.Ports.TryGetValue("13131/tcp", out IList<PortBinding>? bindings) && bindings != null)
-		{
-			foreach (PortBinding binding in bindings)
-			{
-				if (port == 0)
-				{
-					int.TryParse(binding.HostPort, out port);
-				}
-			}
-		}
+		ContainerState? info = await InspectAsync(containerId, cancellationToken);
+		int             port = info != null ? info.AgentPort : 0;
 		if (port == 0)
 		{
 			throw new InvalidOperationException("The session's agent container has no published port; delete its agent from the session menu and start again.");
@@ -319,74 +398,76 @@ public class LaunchDocker : ILauncher
 
 		// Docker's WSL2 backend can hand the container the host GPU: /dev/dxg plus the WSL driver libraries
 		// let the browser's WebGL run on the real GPU instead of software rendering.
-		SystemInfoResponse  info    = await _dockerClient.System.GetSystemInfoAsync(cancellationToken);
-		List<DeviceMapping> devices = new List<DeviceMapping>();
+		(string kernel, bool nvidia) = await RuntimeInfoAsync(cancellationToken);
+		List<string> devices         = new List<string>();
 
 		// clockfs, which makes file times repeatable for a seeded model. Whether one is seeded is only known
 		// at its first request, so every container has to be able to mount it. Only the root agent keeps
 		// the capability: the model's shell drops it, and the agent takes the device away from it (Sandbox).
-		devices.Add(new DeviceMapping { PathOnHost = "/dev/fuse", PathInContainer = "/dev/fuse", CgroupPermissions = "rwm" });
-		if (IsWslBackend(info))
+		devices.Add("/dev/fuse:/dev/fuse:rwm");
+		if (kernel.Contains("WSL2", StringComparison.OrdinalIgnoreCase))
 		{
-			devices.Add(new DeviceMapping { PathOnHost = "/dev/dxg", PathInContainer = "/dev/dxg", CgroupPermissions = "rwm" });
+			devices.Add("/dev/dxg:/dev/dxg:rwm");
 			binds.Add("/usr/lib/wsl:/usr/lib/wsl:ro");
 		}
 
-		// The equivalent of `--gpus all`: when the host has the NVIDIA container runtime, ask it to mount the
-		// driver libraries (CUDA, nvidia-smi, and with the image's NVIDIA_DRIVER_CAPABILITIES=all the video and
-		// graphics families too). Requesting the "nvidia" driver on a host without that runtime fails container
+		// `--gpus all`: when the host has the NVIDIA container runtime, ask it to mount the driver libraries
+		// (CUDA, nvidia-smi, and with the image's NVIDIA_DRIVER_CAPABILITIES=all the video and graphics
+		// families too). Requesting the "nvidia" driver on a host without that runtime fails container
 		// creation outright, hence the gate. /dev/dri is not mapped: Beast's hosts are Windows, and neither
 		// Docker Desktop VM (WSL2 or Hyper-V) exposes it, and a missing host device also fails creation.
-		List<string>        extraHosts     = await HostAliasesAsync(cancellationToken);
-		List<DeviceRequest> deviceRequests = new List<DeviceRequest>();
-		if (HasNvidiaRuntime(info))
+		List<string> extraHosts = await HostAliasesAsync(cancellationToken);
+
+		// The runtime's default hostname is the container's random ID, which anything printing the hostname
+		// would show. The label says which session this is, read back by every launch (ListAgents) to pair it
+		// with its record. Port 13131 is published on 127.0.0.1 with no host port, so the runtime assigns a
+		// free one when the container starts.
+		List<string> args = new List<string>
 		{
-			deviceRequests.Add(new DeviceRequest
-			{
-				Driver       = "nvidia",
-				Count        = -1,
-				Capabilities = new List<IList<string>> { new List<string> { "gpu" } }
-			});
+			"create",
+			"--name", name,
+			"--hostname", "beast",
+			"--workdir", "/workspace",
+			"--label", $"{SessionLabel}={_session.Id}",
+			"--publish", "127.0.0.1::13131/tcp",
+			"--cap-add", "SYS_ADMIN"
+		};
+		foreach (string variable in env)
+		{
+			args.Add("--env");
+			args.Add(variable);
+		}
+		foreach (string host in extraHosts)
+		{
+			args.Add("--add-host");
+			args.Add(host);
+		}
+		foreach (string bind in binds)
+		{
+			args.Add("--volume");
+			args.Add(bind);
+		}
+		foreach (string device in devices)
+		{
+			args.Add("--device");
+			args.Add(device);
+		}
+		if (nvidia)
+		{
+			args.Add("--gpus");
+			args.Add("all");
 		}
 
-		CreateContainerParameters createParams = new CreateContainerParameters
-		{
-			Image = _image,
-			Name  = name,
-			// Docker's default is the container's random ID, which anything printing the hostname would show.
-			Hostname   = "beast",
-			WorkingDir = "/workspace",
-			Env        = env,
-			// Which session this is, read back by every launch (ListAgentsAsync) to pair it with its record.
-			Labels = new Dictionary<string, string> { [SessionLabel] = _session.Id },
-			// Startup arguments to the agent entrypoint (config never travels as env vars; the git identity
-			// above is the one exception because git reads it natively).
-			Cmd          = cmd,
-			ExposedPorts = new Dictionary<string, EmptyStruct> { ["13131/tcp"] = default },
-			HostConfig   = new HostConfig
-			{
-				AutoRemove   = false,
-				ExtraHosts   = extraHosts,
-				PortBindings = new Dictionary<string, IList<PortBinding>>
-				{
-					["13131/tcp"] = new List<PortBinding>
-					{
-						// No HostPort: Docker assigns a free one when the container starts.
-						new PortBinding { HostIP = "127.0.0.1", HostPort = string.Empty }
-					}
-				},
-				Binds          = binds,
-				Devices        = devices,
-				DeviceRequests = deviceRequests,
-				CapAdd         = new List<string> { "SYS_ADMIN" }
-			}
-		};
+		// Startup arguments to the agent entrypoint follow the image (config never travels as env vars; the git
+		// identity above is the one exception because git reads it natively).
+		args.Add(_image);
+		args.AddRange(cmd);
 
-		CreateContainerResponse response = await _dockerClient.Containers.CreateContainerAsync(createParams, cancellationToken);
-		_containerId                     = response.ID;
+		string created = await ContainerCli.RunCheckedAsync(args, cancellationToken);
+		_containerId   = LastLine(created);
 		_log.Verbose($"[docker] Container created: {_containerId}");
 
-		await _dockerClient.Containers.StartContainerAsync(_containerId, new ContainerStartParameters(), cancellationToken);
+		await ContainerCli.RunCheckedAsync(new List<string> { "start", _containerId }, cancellationToken);
 		_hostPort = await PublishedPortAsync(_containerId, cancellationToken);
 		_log.Verbose($"[docker] Container started: {name} on host port {_hostPort}");
 		return _hostPort;
@@ -399,17 +480,40 @@ public class LaunchDocker : ILauncher
 		return $"{os}, {RuntimeInformation.OSArchitecture}";
 	}
 
-	// True when the Docker VM is WSL2, the only backend that exposes /dev/dxg.
-	private static bool IsWslBackend(SystemInfoResponse info)
+	// The runtime VM's kernel version and whether the NVIDIA container runtime is registered. A WSL2 kernel is
+	// the only backend that exposes /dev/dxg. Docker Desktop lists the nvidia runtime once GPU support is
+	// enabled; a native Linux host lists it after installing nvidia-container-toolkit. Docker prints
+	// KernelVersion and Runtimes at the top level; Podman prints host.kernel and has no such runtime list.
+	private static async Task<(string Kernel, bool Nvidia)> RuntimeInfoAsync(CancellationToken cancellationToken)
 	{
-		return info.KernelVersion.Contains("WSL2", StringComparison.OrdinalIgnoreCase);
+		string kernel          = string.Empty;
+		bool   nvidia          = false;
+		string json            = await ContainerCli.RunCheckedAsync(new List<string> { "info", "--format", "{{json .}}" }, cancellationToken);
+		using JsonDocument doc = JsonDocument.Parse(json);
+		JsonElement root       = doc.RootElement;
+
+		kernel = Text(root, "KernelVersion");
+		if (kernel.Length == 0 && root.TryGetProperty("host", out JsonElement host))
+		{
+			kernel = Text(host, "kernel");
+		}
+		if (root.TryGetProperty("Runtimes", out JsonElement runtimes) && runtimes.ValueKind == JsonValueKind.Object)
+		{
+			nvidia = runtimes.TryGetProperty("nvidia", out _);
+		}
+
+		return (kernel, nvidia);
 	}
 
-	// True when the NVIDIA container runtime is registered with the daemon (Docker Desktop lists it once
-	// GPU support is enabled; a native Linux host lists it after installing nvidia-container-toolkit).
-	private static bool HasNvidiaRuntime(SystemInfoResponse info)
+	// The last non-empty line: create prints the new container's id last, after any pull progress.
+	private static string LastLine(string text)
 	{
-		return info.Runtimes != null && info.Runtimes.ContainsKey("nvidia");
+		string last = string.Empty;
+		foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+		{
+			last = line;
+		}
+		return last;
 	}
 
 	// One value from the host's effective git config as seen from cwd (repo-local, then global, then
@@ -451,81 +555,67 @@ public class LaunchDocker : ILauncher
 
 	// True while the container is still running. False once it has exited (e.g. the agent crashed on
 	// bad config), or if it cannot be inspected.
-	public async Task<bool> IsAliveAsync()
+	public Task<bool> IsAliveAsync()
 	{
-		if (_containerId == null)
+		bool alive = false;
+		if (_containerId != null)
 		{
-			return false;
+			List<ContainerState> states = Inspect(new List<string> { _containerId });
+			alive                       = states.Count > 0 && states[0].Running;
+			if (states.Count == 0)
+			{
+				_log.Verbose($"[docker] Inspect found no container {_containerId}");
+			}
 		}
-
-		try
-		{
-			ContainerInspectResponse info = await _dockerClient.Containers.InspectContainerAsync(_containerId);
-			return info.State != null && info.State.Running;
-		}
-		catch (Exception ex)
-		{
-			_log.Verbose($"[docker] Inspect failed: {ex}");
-			return false;
-		}
+		return Task.FromResult(alive);
 	}
 
 	// Returns the container's combined stdout/stderr so a startup crash is visible to the user.
 	public async Task<string> GetLogsAsync(CancellationToken cancellationToken)
 	{
-		if (_containerId == null)
+		string logs = string.Empty;
+		if (_containerId != null)
 		{
-			return string.Empty;
+			(int exitCode, string stdout, string stderr) = await ContainerCli.RunAsync(new List<string> { "logs", _containerId }, cancellationToken);
+			logs = exitCode == 0 ? $"{stdout}{stderr}" : $"(failed to read container logs: {stderr.Trim()})";
 		}
-
-		try
-		{
-			ContainerLogsParameters parameters = new ContainerLogsParameters
-			{
-				ShowStdout = true,
-				ShowStderr = true,
-				Timestamps = false
-			};
-
-			using MultiplexedStream stream = await _dockerClient.Containers.GetContainerLogsAsync(
-				_containerId, false, parameters, cancellationToken);
-			(string stdout, string stderr) = await stream.ReadOutputToEndAsync(cancellationToken);
-
-			return string.IsNullOrEmpty(stderr) ? stdout : stdout + stderr;
-		}
-		catch (Exception ex)
-		{
-			return $"(failed to read container logs: {ex})";
-		}
+		return logs;
 	}
 
 	// Stops the container started or reconnected by StartAsync. It is kept, with whatever was installed
 	// in it, for the next launch here to reconnect to; remove deletes it too (after /finish, when the
 	// worktree it served is gone).
-	public async Task StopAsync(bool remove)
+	public Task StopAsync(bool remove)
 	{
 		if (_containerId != null)
 		{
 			string id = _containerId;
-			try
+			(int stopExit, _, string stopError) = ContainerCli.Run(new List<string> { "stop", "-t", "15", id });
+			if (stopExit == 0)
 			{
-				await _dockerClient.Containers.StopContainerAsync(id, new ContainerStopParameters { WaitBeforeKillSeconds = 15 });
 				_log.Verbose($"[docker] Container stopped: {id}");
 				if (remove)
 				{
-					await _dockerClient.Containers.RemoveContainerAsync(id, new ContainerRemoveParameters());
-					_log.Verbose($"[docker] Container removed: {id}");
+					(int removeExit, _, string removeError) = ContainerCli.Run(new List<string> { "rm", id });
+					if (removeExit == 0)
+					{
+						_log.Verbose($"[docker] Container removed: {id}");
+					}
+					else
+					{
+						_log.Error($"[docker] Error removing container: {removeError.Trim()}");
+					}
 				}
 			}
-			catch (Exception ex)
+			else
 			{
-				_log.Error($"[docker] Error stopping container: {ex}");
+				_log.Error($"[docker] Error stopping container: {stopError.Trim()}");
 			}
 		}
+		return Task.CompletedTask;
 	}
 
 	public void Dispose()
 	{
-		_dockerClient?.Dispose();
 	}
 }

@@ -26,6 +26,7 @@ public static class DecisionRoleTests
 		TestDecisionEndpoint(ctx);
 		TestProduces(ctx);
 		TestWildcardsFollowOutput(ctx);
+		TestForcedModel(ctx);
 		TestEnablementFollowsOutput(ctx);
 		TestSelectionFollowsOutput(ctx);
 		TestHallMonitorRole(ctx);
@@ -102,6 +103,22 @@ public static class DecisionRoleTests
 		ctx.AssertEqual(kChatId, string.Join(",", roles.Roles["TextTestRole"].Models), "Wildcard: a text role takes only the chat model");
 		ctx.AssertEqual(kDecideId, string.Join(",", roles.Roles["DecideTestRole"].Models), "Wildcard: a decisions role takes only the decision model");
 		ctx.AssertEqual(OutputModality.Decisions, roles.Roles["DecideTestRole"].OutputModality, "Wildcard: expansion keeps the output modality");
+	}
+
+	// beast --model: every text role has the forced model alone, through later expansions too; decisions roles keep theirs.
+	private static void TestForcedModel(TestContext ctx)
+	{
+		RoleService roles             = new RoleService(Environment.CurrentDirectory);
+		roles.Roles["TextTestRole"] = TextRole(new List<string> { "a", "b", "*" });
+		roles.Roles["DecideTestRole"] = DecideRole(new List<string> { kDecideId });
+		roles.ForceModel("forced");
+
+		ctx.AssertEqual("forced", string.Join(",", roles.Roles["TextTestRole"].Models), "Forced: a text role has only the forced model");
+		ctx.AssertEqual(kDecideId, string.Join(",", roles.Roles["DecideTestRole"].Models), "Forced: a decisions role keeps its own");
+		ctx.AssertEqual("forced", string.Join(",", roles.GetRole(ReasoningSummarizer.RoleName)?.Models ?? new List<string>()), "Forced: the Summarizer too");
+
+		roles.ExpandModelWildcards(new List<(string Id, List<string> Outputs)> { (kChatId, new List<string> { "text" }) });
+		ctx.AssertEqual("forced", string.Join(",", roles.Roles["TextTestRole"].Models), "Forced: survives wildcard expansion");
 	}
 
 	private static void TestEnablementFollowsOutput(TestContext ctx)

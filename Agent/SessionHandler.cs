@@ -157,7 +157,24 @@ public class SessionHandler
 					}
 				}
 
-				// 3. Wait if there is nothing to do.
+				// 3. Wait if there is nothing to do. A model forced by beast --model that cannot serve the role at
+				// all (no endpoint has it, or it does not write text) never will, and nothing else may stand in:
+				// the turn fails instead of waiting for a model forever.
+				if (_service == null && role != null && _activeSession.NeedsAttention() && roleService.ForcedModel.Length > 0
+					&& registry.GetMillisecondsUntilAvailable(role) == long.MaxValue)
+				{
+					// A turn that fails at once: Busy then Idle, so the client sees the input taken and the work over.
+					_activeSession.SendBusy();
+					_lastFailure = $"the forced model '{roleService.ForcedModel}' cannot run the '{role.Name}' role";
+					transport.Alert(_activeSession.Id, $"beast --model forced '{roleService.ForcedModel}', and it cannot run the '{role.Name}' role: no enabled endpoint serves that id, or it does not write text. No other model is tried.");
+					_activeSession.MarkInterrupted();
+					_modelsExhausted = true;
+					NotifyComplete(role.Name, orchestrator, true);
+					_lastFailure = null;
+					_activeSession.SendIdle();
+					continue;
+				}
+
 				if (!_activeSession.NeedsAttention() || _service == null || role == null)
 				{
 					// Input drained without a turn (a paused session, say) can change what Play would do.
@@ -1381,7 +1398,11 @@ public class SessionHandler
 			}
 		}
 
-		if (target == null)
+		if (roleService.ForcedModel.Length > 0)
+		{
+			transport.Error(_activeSession.Id, $"This run is forced to model '{roleService.ForcedModel}' by beast --model, so /model cannot change it.");
+		}
+		else if (target == null)
 		{
 			transport.Error(_activeSession.Id, $"Unknown model: {modelArg}");
 		}
@@ -1662,13 +1683,27 @@ public class SessionHandler
 
 	// ---- Helpers ----
 
+	private static bool ListsModel(Role role, string configId)
+	{
+		bool listed = false;
+		foreach (string id in role.Models)
+		{
+			listed |= string.Equals(id, configId, StringComparison.OrdinalIgnoreCase);
+		}
+
+		return listed;
+	}
+
 	// Ensures _service matches the session's model and is healthy; creates a replacement when it
 	// is missing, down, or pointing at a different model. Keeps the old service when creation fails.
 	// There is no switch-back to an earlier explicit choice: WORKING is preferred — whatever model
 	// is currently serving stays, and each successful turn records it as the role's preference.
+	// A service on a model the role no longer lists (beast --model forced another) is dropped even when nothing
+	// replaces it: keeping it would be a fallback the role does not allow.
 	private void RefreshService(Role? role, LlmRegistry registry)
 	{
-		if (_service == null || _service.IsDown || _service.Model.ConfigId != _activeSession.Model)
+		bool unlisted = _service != null && role != null && !ListsModel(role, _service.Model.ConfigId);
+		if (_service == null || _service.IsDown || _service.Model.ConfigId != _activeSession.Model || unlisted)
 		{
 			int         minCtx     = _activeSession.ContextLength + GetCompactionReserve();
 			LlmService? newService = registry.CreateService(role, _activeSession.Model, minCtx, false, _activeSession.Data.ConferredSeed);
@@ -1676,6 +1711,10 @@ public class SessionHandler
 			{
 				_activeSession.UpdateModel(newService.Model);
 				_service = newService;
+			}
+			else if (unlisted)
+			{
+				_service = null;
 			}
 		}
 	}

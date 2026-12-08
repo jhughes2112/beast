@@ -8,18 +8,14 @@
     <!-- Lowercase, so the published executable is beast / beast.exe like the command people type. -->
     <AssemblyName>beast</AssemblyName>
     <RootNamespace>Beast</RootNamespace>
-    <PublishSingleFile>true</PublishSingleFile>
-    <!-- Halves the self-contained single-file size (~79 MB to ~40 MB) for a small one-time
-         decompression cost at startup. Full Native AOT is blocked by reflection-based
-         dependencies (Docker.DotNet, Anthropic.SDK, CommandLineParser) — see docs/notes. -->
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <!-- A publish is Native AOT, for the OS doing the build only (AOT cannot cross operating systems); dotnet build
+         and the debugger stay JIT. -->
+    <PublishAot>true</PublishAot>
     <ApplicationIcon Condition="Exists('beast.ico')">beast.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Docker.DotNet" Version="3.125.15" />
     <PackageReference Include="Markdig" Version="1.2.0" />
-    <PackageReference Include="NAudio" Version="2.3.0" />
     <PackageReference Include="Nito.AsyncEx.Coordination" Version="5.1.2" />
     <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
     <PackageReference Include="TextCopy" Version="6.2.1" />
@@ -34,5 +30,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Agent\Agent.csproj" />
   </ItemGroup>
+
+  <Import Project="Beast.Native.targets" />
 
 </Project>
