@@ -798,8 +798,15 @@ public class Session
 		_bundle.OnAssistantTurn(payload.AssistantText, payload.Thinking, payload.ToolCalls);
 
 		// RecordTurnUsage feeds the reported size into the budget (ContextBudget.RecordMeasurement),
-		// which resets pending reservations: the size already includes any prior tool outputs.
-		RecordTurnUsage(payload.Usage);
+		// which resets pending reservations: the size already includes any prior tool outputs. A further
+		// tool call of a model call already returned measured nothing new: the results of the calls before
+		// it are not in that measurement, so it must not settle their reservations.
+		if (!payload.ContinuesModelCall)
+		{
+			RecordTurnUsage(payload.Usage);
+		}
+
+		RecordTurnBilling(payload.Billed);
 	}
 
 	// Delivers the output of a tool call that finished AFTER its slot was already answered — an
@@ -902,15 +909,20 @@ public class Session
 		_budget.RecordMeasurement(promptTokens);
 	}
 
-	// Commits one turn's usage and cost into the monotonic session totals.
-	internal void RecordTurnUsage(TokenUsageInfo usage)
+	// Commits the tokens one turn is charged into the monotonic session totals.
+	private void RecordTurnBilling(TokenUsageInfo billed)
 	{
 		// Cumulative input tracks only fresh (non-cached) tokens — cached reads are already "paid for"
 		// and don't represent additional spend across turns. PromptTokens is the TOTAL the provider
 		// processed (including cached), so subtract CachedTokens to get the fresh portion.
-		_data.CumulativeInputTokens  += usage.PromptTokens - usage.CachedTokens;
-		_data.CumulativeOutputTokens += usage.CompletionTokens;
-		_data.LastTokenUsage          = usage;
+		_data.CumulativeInputTokens  += billed.PromptTokens - billed.CachedTokens;
+		_data.CumulativeOutputTokens += billed.CompletionTokens;
+	}
+
+	// Commits one turn's measured context: the figures the status bar shows and the budget sizes from.
+	private void RecordTurnUsage(TokenUsageInfo usage)
+	{
+		_data.LastTokenUsage = usage;
 		// The context size is exactly the tokens the provider processed this turn: the whole prompt it
 		// read plus the completion it produced. That is the conversation's true size going into the
 		// next turn, and it already includes any tool outputs appended since the last response, so the

@@ -34,8 +34,12 @@ public class ProtocolCallPayload
 	// Finish reason string as reported by the API (e.g. "stop", "tool_calls", "length").
 	public string FinishReason { get; }
 
-	// Token counts for this call.
+	// Token counts for this call: the context it read and wrote.
 	public TokenUsageInfo Usage { get; }
+
+	// The tokens this turn is charged, which Cost prices. The same as Usage unless the provider bills
+	// several turns at once (a CLI that reports a prompt's totals only when its last turn ends).
+	public TokenUsageInfo Billed { get; }
 
 	// Cost in USD already computed by the provider using its model config.
 	public decimal Cost { get; }
@@ -60,7 +64,7 @@ public class ProtocolCallPayload
 		decimal        cost,
 		object?        nativeAnthropic = null,
 		object?        nativeResponses = null)
-		: this(assistantText, thinking, toolCalls, toolResults, finishReason, usage, cost, nativeAnthropic, nativeResponses, false)
+		: this(assistantText, thinking, toolCalls, toolResults, finishReason, usage, usage, cost, nativeAnthropic, nativeResponses, false)
 	{
 	}
 
@@ -71,6 +75,7 @@ public class ProtocolCallPayload
 		List<ToolResult>                toolResults,
 		string         finishReason,
 		TokenUsageInfo usage,
+		TokenUsageInfo billed,
 		decimal        cost,
 		object?        nativeAnthropic,
 		object?        nativeResponses,
@@ -82,6 +87,7 @@ public class ProtocolCallPayload
 		ToolResults        = toolResults;
 		FinishReason       = finishReason;
 		Usage              = usage;
+		Billed             = billed;
 		Cost               = cost;
 		NativeAnthropic    = nativeAnthropic;
 		NativeResponses    = nativeResponses;
@@ -91,7 +97,13 @@ public class ProtocolCallPayload
 	// The same turn, marked as a further tool call of a model call already returned.
 	public ProtocolCallPayload ContinuingModelCall()
 	{
-		return new ProtocolCallPayload(AssistantText, Thinking, ToolCalls, ToolResults, FinishReason, Usage, Cost, NativeAnthropic, NativeResponses, true);
+		return new ProtocolCallPayload(AssistantText, Thinking, ToolCalls, ToolResults, FinishReason, Usage, Billed, Cost, NativeAnthropic, NativeResponses, true);
+	}
+
+	// The same turn, charged the billed tokens at cost in place of its own usage.
+	public ProtocolCallPayload BilledAs(TokenUsageInfo billed, decimal cost)
+	{
+		return new ProtocolCallPayload(AssistantText, Thinking, ToolCalls, ToolResults, FinishReason, Usage, billed, cost, NativeAnthropic, NativeResponses, ContinuesModelCall);
 	}
 }
 

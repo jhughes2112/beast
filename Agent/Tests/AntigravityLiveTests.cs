@@ -10,10 +10,10 @@ using System.Threading.Tasks;
 // Live checks of the Antigravity protocol against the real CLI and the Google subscription configured
 // in ~/.beast/settings.json, through the production turn loop (LlmService, ToolDispatch). Opt-in with
 // --test-antigravity and never part of --test: there is no fake for the CLI, and each run spends a
-// few small Flash requests from the subscription.
+// few small requests from the subscription.
 public static class AntigravityLiveTests
 {
-	private const string kModelId = "antigravity/gemini-3.8-flash";
+	private const string kModelId = "antigravity/gemini-4-neon";
 
 	private sealed class Rig
 	{
@@ -112,6 +112,14 @@ public static class AntigravityLiveTests
 		ctx.AssertEqual(ProtocolCallOutcome.Success, answer.Outcome, $"Antigravity ToolRoundTrip: the answer turn succeeds ({answer.ErrorMessage})");
 		ctx.AssertContains(answer.Payload?.AssistantText ?? string.Empty, "echo: zebra", "Antigravity ToolRoundTrip: the model saw Beast's result");
 		ReportUsage(ctx, "ToolRoundTrip answer", answer, true);
+
+		// The answer is charged both model calls of the prompt: the sizes the two calls measured.
+		int calls   = (call.Payload?.Usage.PromptTokens ?? 0) + (answer.Payload?.Usage.PromptTokens ?? 0) + (answer.Payload?.Usage.CompletionTokens ?? 0);
+		int charged = (answer.Payload?.Billed.PromptTokens ?? 0) + (answer.Payload?.Billed.CompletionTokens ?? 0);
+		ctx.AssertEqual(calls, charged, "Antigravity ToolRoundTrip: the answer is charged both model calls");
+		ctx.Assert((answer.Payload?.Billed.CachedTokens ?? 0) > 0, "Antigravity ToolRoundTrip: the prompt's cached reads are charged as cached");
+		ctx.AssertEqual((answer.Payload?.Usage.PromptTokens ?? 0) + (answer.Payload?.Usage.CompletionTokens ?? 0), rig.Session.ContextLength,
+			"Antigravity ToolRoundTrip: the context is the last model call's size");
 	}
 
 	// Two calls asked for at once: Antigravity runs them one after another, each its own turn.
@@ -232,13 +240,17 @@ public static class AntigravityLiveTests
 		ctx.Assert(log.Contains("part 2 of 3 of a long prompt delivered"), "Antigravity LongSeed: the transcript went over in parts");
 	}
 
-	// A turn that ends in a tool call is charged its model call's tokens as prompt; only the turn
-	// that finishes the prompt carries output.
+	// Every turn measures its model call's context; only the turn that finishes the prompt carries
+	// output, and it alone is charged: the whole prompt's totals, cached reads included.
 	private static void ReportUsage(TestContext ctx, string label, ProtocolResult result, bool finishesPrompt)
 	{
-		TokenUsageInfo? usage = result.Payload?.Usage;
-		ctx.Log($"    {label}: prompt {usage?.PromptTokens ?? 0} (cached {usage?.CachedTokens ?? 0}), completion {usage?.CompletionTokens ?? 0}");
+		TokenUsageInfo? usage  = result.Payload?.Usage;
+		TokenUsageInfo? billed = result.Payload?.Billed;
+		ctx.Log($"    {label}: context prompt {usage?.PromptTokens ?? 0} (cached {usage?.CachedTokens ?? 0}), completion {usage?.CompletionTokens ?? 0}; "
+			+ $"billed prompt {billed?.PromptTokens ?? 0} (cached {billed?.CachedTokens ?? 0}), completion {billed?.CompletionTokens ?? 0}");
 		ctx.Assert(usage != null && usage.PromptTokens > 0 && (!finishesPrompt || usage.CompletionTokens > 0), $"Antigravity {label}: usage comes from the CLI's own counters");
+		ctx.Assert(billed != null && (finishesPrompt ? billed.PromptTokens >= usage!.PromptTokens && billed.CompletionTokens > 0 : billed.PromptTokens == 0 && billed.CompletionTokens == 0),
+			$"Antigravity {label}: {(finishesPrompt ? "charged the prompt's totals" : "charged nothing until the prompt ends")}");
 	}
 
 	private static Rig Build(string token)
@@ -246,7 +258,7 @@ public static class AntigravityLiveTests
 		ModelConfig config = new ModelConfig
 		{
 			Id              = kModelId,
-			Name            = "Gemini Flash (subscription)",
+			Name            = "Gemini Neon (subscription)",
 			ContextWindow   = 1000000,
 			Input           = new List<string> { "text", "image" },
 			ReasoningEffort = "low"

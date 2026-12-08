@@ -40,9 +40,13 @@ using System.Threading.Tasks;
 // answered, the prompt cancelled, and the text sent as the next prompt, so it reaches the model as
 // the user's own turn rather than as tool output.
 //
-// Usage is the CLI's own: after each model call it reports that call's tokens (usage_update), and a
-// finished prompt reports the totals of all its calls. A turn that ends in a tool call is charged its
-// call's tokens as prompt; the last turn takes whatever of the totals is left, with all the output.
+// Usage is the CLI's own: after each model call it reports that call's size (usage_update), with no
+// split into fresh, cached and output, and a finished prompt reports the totals of all its calls with
+// that split. So each turn measures the context from its call's size, and the prompt's last turn is
+// charged the whole prompt's totals; the turns before it are charged nothing. Where no call reports its
+// split, a turn's context follows the cache rule the live display uses: what the conversation held
+// after the call before it is cached, the rest is fresh. A prompt ended by a cancel reports its totals
+// too, and the next prompt's last turn is charged them.
 public sealed class ProtocolAntigravity : IMcpToolHost
 {
 	private const string kServerName = "beast";
@@ -82,11 +86,18 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 	// User content (text and image blocks) committed since the last thing sent to the process.
 	private readonly List<JsonObject> _unsent = new List<JsonObject>();
 
-	// The session/prompt request in flight (0 = none), the tokens of it already returned with earlier
-	// turns, and the tokens of the model call that has not been returned yet.
+	// The session/prompt request in flight (0 = none), how many of its turns were already returned, the
+	// size of the model call not returned yet, and the conversation's size before that call.
 	private int _promptId;
-	private int _reported;
+	private int _returned;
 	private int _callUsed;
+	private int _callBase;
+
+	// The conversation's size after its last model call; 0 once the CLI's conversation starts over.
+	private int _context;
+
+	// The totals of prompts that ended in a cancel, not yet charged to a turn.
+	private TokenUsageInfo _unbilled = new TokenUsageInfo { PromptTokens = 0, CompletionTokens = 0, CachedTokens = 0 };
 
 	// The held MCP requests by call id, the call of the turn last returned, and the committed results.
 	private readonly Dictionary<string, TaskCompletionSource<JsonObject>> _held    = new Dictionary<string, TaskCompletionSource<JsonObject>>(StringComparer.Ordinal);
@@ -495,10 +506,31 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 							}
 						}
 
+						// A model call made before the cancel landed still grew the conversation.
+						if (evt["params"]?["update"] is JsonObject update && update["sessionUpdate"]?.ToString() == "usage_update"
+							&& update["used"] is JsonValue used && used.TryGetValue(out int size) && size > 0)
+						{
+							lock (_lock)
+							{
+								_context = size;
+							}
+						}
+
+						// The cancelled prompt's totals are charged to the next prompt's last turn.
 						atRest = AcpConnection.IsResponseTo(evt, promptId);
 						if (atRest && evt["result"]?["usage"] is JsonObject usage)
 						{
 							tokens = ReadInt(usage, "totalTokens");
+							lock (_lock)
+							{
+								int cached = ReadInt(usage, "cachedReadTokens");
+								_unbilled  = new TokenUsageInfo
+								{
+									PromptTokens     = _unbilled.PromptTokens + ReadInt(usage, "inputTokens") + cached,
+									CompletionTokens = _unbilled.CompletionTokens + ReadInt(usage, "outputTokens"),
+									CachedTokens     = _unbilled.CachedTokens + cached
+								};
+							}
 						}
 					}
 				}
@@ -550,6 +582,7 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 			Antigravity.DeleteStateDir(_stateDir);
 			_stateDir = string.Empty;
 			_resumeId = string.Empty;
+			_context  = 0;
 		}
 
 		_sessionId = string.Empty;
@@ -583,8 +616,9 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 	private void ResetPromptLocked()
 	{
 		_promptId = 0;
-		_reported = 0;
+		_returned = 0;
 		_callUsed = 0;
+		_callBase = 0;
 	}
 
 	// ---- Sending ----
@@ -854,17 +888,22 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 					{
 						lock (_lock)
 						{
+							_callBase = _context;
 							_callUsed = tokens;
+							_context  = tokens;
 						}
 					}
 
+					// Nothing is charged until the prompt ends.
 					int prompt;
+					int cached;
 					lock (_lock)
 					{
 						prompt = _callUsed;
+						cached = Math.Min(_callBase, _callUsed);
 					}
 
-					onProgress(prompt, streamedChars / 4, Cost(model, prompt, 0, streamedChars / 4), 0);
+					onProgress(prompt, streamedChars / 4, 0m, cached);
 				}
 				else if (method == "session/request_permission")
 				{
@@ -915,8 +954,8 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 	}
 
 	// The model called one of Beast's tools: the turn so far, with that call, goes back to Beast. The
-	// tokens of the model call that made it are known already; a second call from the same model call
-	// has none of its own.
+	// size of the model call that made it is known already; a second call from the same model call
+	// has none of its own. The prompt's last turn is charged for all of them.
 	private ProtocolResult CompleteToolCall(JsonObject call, StringBuilder text, StringBuilder thinking, LlmModel model)
 	{
 		SemanticToolCall toolCall = new SemanticToolCall
@@ -927,16 +966,19 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 		};
 
 		int prompt;
+		int cached;
 		lock (_lock)
 		{
 			_outstandingId = toolCall.Id;
 			prompt         = _callUsed;
-			_reported     += _callUsed;
-			_callUsed      = 0;
+			cached         = Math.Min(_callBase, _callUsed);
+			_returned++;
+			_callUsed = 0;
 		}
 
-		TokenUsageInfo      usage   = new TokenUsageInfo { PromptTokens = prompt, CompletionTokens = 0, CachedTokens = 0 };
-		ProtocolCallPayload payload = new ProtocolCallPayload(text.ToString(), thinking.ToString(), new List<SemanticToolCall> { toolCall }, new List<ToolResult>(), "tool_calls", usage, Cost(model, prompt, 0, 0));
+		TokenUsageInfo      usage   = new TokenUsageInfo { PromptTokens = prompt, CompletionTokens = 0, CachedTokens = cached };
+		TokenUsageInfo      none    = new TokenUsageInfo { PromptTokens = 0, CompletionTokens = 0, CachedTokens = 0 };
+		ProtocolCallPayload payload = new ProtocolCallPayload(text.ToString(), thinking.ToString(), new List<SemanticToolCall> { toolCall }, new List<ToolResult>(), "tool_calls", usage, 0m).BilledAs(none, 0m);
 
 		// No model call was reported since the last tool call, so this one came from the same model call.
 		if (prompt == 0)
@@ -947,16 +989,20 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 		return ProtocolResult.Succeeded(payload);
 	}
 
-	// The prompt's own response: the turn is over. Its usage totals every model call of the prompt, so
-	// this turn takes what earlier turns have not already been charged. A response with no usage made
-	// no model call at all — the CLI reports its own failures as message text — and is a failed turn.
+	// The prompt's own response: the turn is over. Its usage totals every model call of the prompt, and
+	// this turn is charged all of it. A response with no usage made no model call at all — the CLI
+	// reports its own failures as message text — and is a failed turn.
 	private ProtocolResult CompletePrompt(JsonObject response, StringBuilder text, StringBuilder thinking, LlmModel model, SessionLogger logger)
 	{
 		ProtocolResult result;
-		int            reported;
+		int            returned;
+		int            callUsed;
+		int            callBase;
 		lock (_lock)
 		{
-			reported = _reported;
+			returned = _returned;
+			callUsed = _callUsed;
+			callBase = _callBase;
 			ResetPromptLocked();
 		}
 
@@ -989,17 +1035,38 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 		}
 		else
 		{
-			int    total   = ReadInt(usage, "totalTokens");
-			int    output  = ReadInt(usage, "outputTokens");
-			int    prompt  = Math.Max(0, total - reported - output);
-			int    cached  = Math.Min(ReadInt(usage, "cachedReadTokens"), prompt);
-			string stopped = response["result"]?["stopReason"]?.ToString() ?? "end_turn";
+			int            output  = ReadInt(usage, "outputTokens");
+			int            cached  = ReadInt(usage, "cachedReadTokens");
+			int            prompt  = ReadInt(usage, "inputTokens") + cached;
+			string         stopped = response["result"]?["stopReason"]?.ToString() ?? "end_turn";
+			TokenUsageInfo billed  = TakeBilling(prompt, cached, output);
 
-			TokenUsageInfo info = new TokenUsageInfo { PromptTokens = prompt, CompletionTokens = output, CachedTokens = cached };
-			result              = ProtocolResult.Succeeded(new ProtocolCallPayload(text.ToString(), thinking.ToString(), new List<SemanticToolCall>(), new List<ToolResult>(),
-				ProtocolHelpers.TurnFinishReason(stopped, false), info, Cost(model, prompt - cached, cached, output)));
+			// A prompt of one model call measured its context with the split; otherwise the last call's
+			// size is the context, and it holds every call's output.
+			TokenUsageInfo context = new TokenUsageInfo { PromptTokens = prompt, CompletionTokens = output, CachedTokens = cached };
+			if (returned > 0 && callUsed > 0)
+			{
+				int read = Math.Max(0, callUsed - output);
+				context  = new TokenUsageInfo { PromptTokens = read, CompletionTokens = callUsed - read, CachedTokens = Math.Min(callBase, read) };
+			}
+
+			ProtocolCallPayload payload = new ProtocolCallPayload(text.ToString(), thinking.ToString(), new List<SemanticToolCall>(), new List<ToolResult>(),
+				ProtocolHelpers.TurnFinishReason(stopped, false), context, 0m);
+			result = ProtocolResult.Succeeded(payload.BilledAs(billed, Cost(model, billed.PromptTokens - billed.CachedTokens, billed.CachedTokens, billed.CompletionTokens)));
 		}
 		return result;
+	}
+
+	// This prompt's totals plus those of the prompts a cancel ended since the last charge.
+	private TokenUsageInfo TakeBilling(int prompt, int cached, int output)
+	{
+		TokenUsageInfo billed;
+		lock (_lock)
+		{
+			billed    = new TokenUsageInfo { PromptTokens = prompt + _unbilled.PromptTokens, CompletionTokens = output + _unbilled.CompletionTokens, CachedTokens = cached + _unbilled.CachedTokens };
+			_unbilled = new TokenUsageInfo { PromptTokens = 0, CompletionTokens = 0, CachedTokens = 0 };
+		}
+		return billed;
 	}
 
 	// Only Beast's own tools may run. What is left of Antigravity's built-ins is refused, which the

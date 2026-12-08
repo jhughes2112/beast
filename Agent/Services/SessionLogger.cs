@@ -246,14 +246,21 @@ public class SessionLogger
 	// tokens the provider reported, the per-million prices they were charged at, the cost that came
 	// to, and the session's total afterwards. Everything needed to recompute one request is on its own
 	// lines, so a session's total can be added up from its log and held against the provider's bill.
-	public void WriteUsage(LlmModel model, TokenUsageInfo usage, decimal cost, decimal sessionTotal)
+	// A provider that bills several turns at once charges a turn other tokens than it measured; the
+	// context line then shows what it measured.
+	public void WriteUsage(LlmModel model, TokenUsageInfo usage, TokenUsageInfo billed, decimal cost, decimal sessionTotal)
 	{
 		try
 		{
 			CostConfig    price = model.Config.Cost;
 			StringBuilder sb    = new StringBuilder();
 			sb.AppendLine($"billed:   {model.ConfigId} at {model.Endpoint}");
-			sb.AppendLine($"usage:    prompt {usage.PromptTokens} (cached {usage.CachedTokens}), completion {usage.CompletionTokens}");
+			sb.AppendLine($"usage:    prompt {billed.PromptTokens} (cached {billed.CachedTokens}), completion {billed.CompletionTokens}");
+			if (!ReferenceEquals(usage, billed))
+			{
+				sb.AppendLine($"context:  prompt {usage.PromptTokens} (cached {usage.CachedTokens}), completion {usage.CompletionTokens}");
+			}
+
 			sb.AppendLine($"prices:   input ${price.Input}, output ${price.Output}, cache read ${price.CacheRead}, cache write ${price.CacheWrite} per million tokens");
 			sb.AppendLine($"cost:     ${cost:0.000000}, session total ${sessionTotal:0.000000}");
 			sb.AppendLine();
