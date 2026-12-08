@@ -213,8 +213,24 @@ public class Program
 			agentContext = new LaunchDocker(AgentImage, log, chosen, existing);
 		}
 
-		await using BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, forcedModel, unattended);
-		return await app.Run();
+		int exitCode;
+		await using (BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, forcedModel, unattended))
+		{
+			exitCode = await app.Run();
+		}
+
+		// An unattended run's session was made for it alone: once the app has shut its agent down and removed the
+		// container, its folder (record, conversations, logs) goes too, so nothing of the run is kept.
+		if (unattended && session != null)
+		{
+			string error = SessionStore.DeleteDir(session);
+			if (error.Length > 0)
+			{
+				log.Error($"Could not remove the -p session's folder {session.Dir}: {error}");
+			}
+		}
+
+		return exitCode;
 	}
 
 	private const string AgentImage = "beastagent";
@@ -231,8 +247,8 @@ public class Program
 	// left the menu, or an error to print.
 	//   - --worktree none: this folder's most recently used bare session, made if it has none.
 	//   - --worktree <name>: that worktree session of this folder's repository, made if it does not exist.
-	//   - An unattended run (-p) without --worktree: the session used here most recently, bare or worktree, so
-	//     a follow-up such as -p "Yes, continue" reaches the work it answers; a new bare session if there is none.
+	//   - An unattended run (-p): a new bare session of its own, which Main deletes when the run ends, so every
+	//     run starts fresh and leaves no history. It cannot be combined with --worktree.
 	//   - Otherwise the session menu, always.
 	private static (SessionRecord? Session, string Error) ResolveSession(string cwd, string? nameArg, bool unattended, List<LaunchDocker.AgentContainer> agents)
 	{
@@ -241,13 +257,13 @@ public class Program
 		SessionRecord?      session  = null;
 		string              error    = string.Empty;
 
-		if (unattended && string.IsNullOrWhiteSpace(nameArg))
+		if (unattended && !string.IsNullOrWhiteSpace(nameArg))
 		{
-			session = LatestHere(sessions, cwd, repo);
-			if (session == null)
-			{
-				(session, error) = BareSession(cwd, null, string.Empty, agents);
-			}
+			error = "-p runs a fresh session that is deleted when it ends, so it cannot be combined with --worktree.";
+		}
+		else if (unattended)
+		{
+			(session, error) = BareSession(cwd, null, "-p", agents);
 		}
 		else if (string.Equals(nameArg, "none", StringComparison.OrdinalIgnoreCase))
 		{
@@ -297,22 +313,6 @@ public class Program
 			}
 		}
 		return (session, error);
-	}
-
-	// The session of this folder used most recently: one of its bare sessions, or a worktree session of its
-	// repository, the same ones the session menu lists under Here. sessions is sorted newest first.
-	private static SessionRecord? LatestHere(List<SessionRecord> sessions, string cwd, string repo)
-	{
-		SessionRecord? latest = null;
-		foreach (SessionRecord session in sessions)
-		{
-			bool here = session.IsBare ? SessionStore.SameFolder(session.Folder, cwd) : repo.Length > 0 && SessionStore.SameFolder(session.Folder, repo);
-			if (latest == null && here)
-			{
-				latest = session;
-			}
-		}
-		return latest;
 	}
 
 	// The bare session found, or a new one of that name when none was (refused for a folder that must not be handed over).
@@ -650,10 +650,10 @@ public class Program
 		Console.WriteLine();
 		Console.WriteLine("Options:");
 		Console.WriteLine("  <switch>          Any command switch, sent to the conversation that was last on screen");
-		Console.WriteLine("  -p <text>         Run unattended: everything after -p is the prompt, sent to the conversation last on screen in this");
-		Console.WriteLine("                    folder's most recent session. No screen is drawn, unsure host commands are refused, and Beast exits");
-		Console.WriteLine("                    once nothing is left running. Stdout gets only that conversation's last answer; errors go to stderr");
-		Console.WriteLine("                    and the exit code is 1 when there is no answer. Ctrl+C stops it.");
+		Console.WriteLine("  -p <text>         Run unattended: everything after -p is the prompt, sent to a fresh session in this folder that is");
+		Console.WriteLine("                    deleted when the run ends, so no history is kept. No screen is drawn, unsure host commands are");
+		Console.WriteLine("                    refused, and Beast exits once nothing is left running. Stdout gets only the last answer; errors go");
+		Console.WriteLine("                    to stderr and the exit code is 1 when there is no answer. Ctrl+C stops it. Not with --worktree.");
 		Console.WriteLine("  --model <id>      Run every conversation, subagents included, on that model alone, whatever the roles say;");
 		Console.WriteLine("                    no fallback to another model, and /model cannot change it");
 		Console.WriteLine("  --worktree <name> Start (or make) that worktree session of this repository, without the menu; none for this folder's latest bare session");

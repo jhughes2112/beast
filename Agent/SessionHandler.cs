@@ -166,7 +166,7 @@ public class SessionHandler
 					// A turn that fails at once: Busy then Idle, so the client sees the input taken and the work over.
 					_activeSession.SendBusy();
 					_lastFailure = $"the forced model '{roleService.ForcedModel}' cannot run the '{role.Name}' role";
-					transport.Alert(_activeSession.Id, $"beast --model forced '{roleService.ForcedModel}', and it cannot run the '{role.Name}' role: no enabled endpoint serves that id, or it does not write text. No other model is tried.");
+					transport.Alert(_activeSession.Id, ForcedModelProblem(roleService.ForcedModel, role, registry));
 					_activeSession.MarkInterrupted();
 					_modelsExhausted = true;
 					NotifyComplete(role.Name, orchestrator, true);
@@ -1682,6 +1682,38 @@ public class SessionHandler
 	}
 
 	// ---- Helpers ----
+
+	// Why the model forced by beast --model cannot run the role, with the enabled models that could.
+	private static string ForcedModelProblem(string forced, Role role, LlmRegistry registry)
+	{
+		List<string> serving = new List<string>();
+		foreach ((string id, LlmModel candidate) in registry.SnapshotModels())
+		{
+			if (OutputModality.Produces(candidate.Config.Output, role.Produces))
+			{
+				serving.Add(id);
+			}
+		}
+		serving.Sort(StringComparer.OrdinalIgnoreCase);
+
+		LlmModel? model = registry.GetModel(forced);
+		string    why;
+		if (model == null)
+		{
+			why = $"--model '{forced}' is not an enabled model.";
+		}
+		else if (!OutputModality.Produces(model.Config.Output, role.Produces))
+		{
+			why = $"--model '{model.ConfigId}' produces {string.Join(", ", model.Config.Output)}, and the '{role.Name}' role needs {role.Produces}.";
+		}
+		else
+		{
+			why = $"--model '{model.ConfigId}' is down: it failed in a way retrying will not fix.";
+		}
+
+		string choices = serving.Count > 0 ? $"Models that can run the '{role.Name}' role:\n  {string.Join("\n  ", serving)}" : $"No enabled model can run the '{role.Name}' role.";
+		return $"{why}\n{choices}";
+	}
 
 	private static bool ListsModel(Role role, string configId)
 	{
