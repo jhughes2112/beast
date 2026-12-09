@@ -968,11 +968,20 @@ public class Session
 		return unreported;
 	}
 
+	// The system prompt the conversation carries now; "" before it has one.
+	public string SystemPrompt
+	{
+		get
+		{
+			return _bundle.Canonical.Messages.Count > 0 && _bundle.Canonical.Messages[0] is SystemMessage system ? system.Text : string.Empty;
+		}
+	}
+
 	// Adds or removes the seeded-run note at the end of the system prompt. Dynamic because only the model about
 	// to answer decides it; a conversation already carrying the right text is left byte-identical.
 	public void SetSeededRun(bool seeded)
 	{
-		string current = _bundle.Canonical.Messages.Count > 0 && _bundle.Canonical.Messages[0] is SystemMessage system ? system.Text : string.Empty;
+		string current = SystemPrompt;
 		bool   hasNote = current.EndsWith(RoleService.SeededRunNote, StringComparison.Ordinal);
 		if (seeded != hasNote)
 		{

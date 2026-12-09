@@ -45,13 +45,13 @@ public static class Sandbox
 	public const string ReadOnlyShellUser = "beast-ro";
 	public const string ReadOnlyShellHome = "/home/beast-ro";
 
-	private static string _root  = string.Empty;
-	private static string _extra = string.Empty;
-	private static bool   _shellUserActive;
-	private static bool   _readOnlyUserActive;
-	private static bool   _ownershipMounted;
-	private static uint   _uid;
-	private static uint   _gid;
+	private static          string       _root   = string.Empty;
+	private static readonly List<string> _extras = new List<string>();
+	private static          bool         _shellUserActive;
+	private static          bool         _readOnlyUserActive;
+	private static          bool         _ownershipMounted;
+	private static          uint         _uid;
+	private static          uint         _gid;
 
 	// How long the ownership mount lets the kernel keep an entry's owner, plus a margin (clockfs.c).
 	private const int kOwnershipCacheMs = 1100;
@@ -178,8 +178,8 @@ public static class Sandbox
 	// root on Linux and the image created the account.
 	public static void Initialize(string workspaceRoot)
 	{
-		_root               = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
-		_extra              = string.Empty;
+		_root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
+		_extras.Clear();
 		_shellUserActive    = false;
 		_readOnlyUserActive = false;
 		_ownershipMounted   = false;
@@ -197,7 +197,7 @@ public static class Sandbox
 	// lockdown, the ownership mount and the clock leave it alone: whoever binds it owns it.
 	public static void AddExtraFolder(string folder)
 	{
-		_extra = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+		_extras.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)));
 	}
 
 	// Mounts clockfs in owner mode over the workspace, once at startup before the lockdown: the shell user
@@ -429,23 +429,31 @@ public static class Sandbox
 	// allowAttachments opens one reading hole: the staged attachments the model is told it can
 	// inspect again, which live in the state folder (outside the workspace, in the container). The other
 	// is always open: the compaction logs, where a compacted conversation is told its old tool calls are,
-	// both the originals and the copies its shell reads (CompactionLog.ReadableDir). The extra folder, when
-	// AddExtraFolder set one, is open for reading and writing like the workspace.
+	// both the originals and the copies its shell reads (CompactionLog.ReadableDir). The extra folders, when
+	// AddExtraFolder set some, are open for reading and writing like the workspace.
 	public static (string? Path, string Error) Confine(string path, bool write, bool allowAttachments)
 	{
 		string? resolved = null;
 		string  error    = string.Empty;
 
-		string real       = ResolveLinks(System.IO.Path.IsPathRooted(path) ? path : System.IO.Path.Combine(Environment.CurrentDirectory, path));
-		string root       = Root;
-		string state      = ResolveLinks(System.IO.Path.GetFullPath(AgentState.Root));
-		string staged     = ResolveLinks(System.IO.Path.GetFullPath(MediaIntake.StagingFolder()));
-		string compaction = ResolveLinks(System.IO.Path.GetFullPath(AgentState.CompactionLogsDir));
-		string readable   = ResolveLinks(System.IO.Path.GetFullPath(CompactionLog.ReadableDir));
-		string beast      = System.IO.Path.Combine(root, ".beast");
-		string temp       = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetTempPath());
-		string extra      = _extra.Length > 0 ? ResolveLinks(_extra) : string.Empty;
-		string also       = extra.Length > 0 ? $", {temp} and {extra}" : $" and {temp}";
+		string       real       = ResolveLinks(System.IO.Path.IsPathRooted(path) ? path : System.IO.Path.Combine(Environment.CurrentDirectory, path));
+		string       root       = Root;
+		string       state      = ResolveLinks(System.IO.Path.GetFullPath(AgentState.Root));
+		string       staged     = ResolveLinks(System.IO.Path.GetFullPath(MediaIntake.StagingFolder()));
+		string       compaction = ResolveLinks(System.IO.Path.GetFullPath(AgentState.CompactionLogsDir));
+		string       readable   = ResolveLinks(System.IO.Path.GetFullPath(CompactionLog.ReadableDir));
+		string       beast      = System.IO.Path.Combine(root, ".beast");
+		string       temp       = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetTempPath());
+		bool         inExtra    = false;
+		List<string> named      = new List<string> { temp };
+		foreach (string folder in _extras)
+		{
+			string extra = ResolveLinks(folder);
+			inExtra      = inExtra || IsUnder(real, extra);
+			named.Add(extra);
+		}
+
+		string also = named.Count > 1 ? $", {string.Join(", ", named.GetRange(0, named.Count - 1))} and {named[named.Count - 1]}" : $" and {temp}";
 
 		if (allowAttachments && !write && IsUnder(real, staged))
 		{
@@ -459,7 +467,7 @@ public static class Sandbox
 		{
 			error = $"Error: {path} is in the agent's own state (.beast), which is off limits.";
 		}
-		else if (!IsUnder(real, root) && !IsUnder(real, temp) && !(extra.Length > 0 && IsUnder(real, extra)))
+		else if (!IsUnder(real, root) && !IsUnder(real, temp) && !inExtra)
 		{
 			error = $"Error: {path} is outside the workspace ({root}). File tools only work inside the workspace{also}.";
 		}

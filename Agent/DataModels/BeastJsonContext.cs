@@ -21,6 +21,7 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(Dictionary<string, List<string>>))]
 [JsonSerializable(typeof(ConfigEndpointsPayload))]
 [JsonSerializable(typeof(ConfigCatalogPayload))]
+[JsonSerializable(typeof(Dictionary<string, List<DiscoveredModel>>))]
 [JsonSerializable(typeof(ConfigApplyPayload))]
 [JsonSerializable(typeof(ConfigTestPayload))]
 [JsonSerializable(typeof(ConfigSearchApplyPayload))]

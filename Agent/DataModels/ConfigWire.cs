@@ -92,6 +92,10 @@ public class ConfigRoleModel
 	[JsonPropertyName("id")]
 	public string Id { get; set; } = string.Empty;
 
+	// The model's friendly name from its catalog; the id when the catalog has none or the model is not registered.
+	[JsonPropertyName("name")]
+	public string Name { get; set; } = string.Empty;
+
 	// Cost and modalities, so the ordering decision can be made without leaving the editor.
 	[JsonPropertyName("label")]
 	public string Label { get; set; } = string.Empty;
@@ -165,6 +169,10 @@ public class ConfigModelInfo
 
 	[JsonPropertyName("name")]
 	public string Name { get; set; } = string.Empty;
+
+	// A few words on what the model is for; "" when the catalog has none.
+	[JsonPropertyName("summary")]
+	public string Summary { get; set; } = string.Empty;
 
 	[JsonPropertyName("contextWindow")]
 	public int ContextWindow { get; set; } = 0;
@@ -260,4 +268,9 @@ public class ConfigApplyPayload
 	// forgetting every model keeps the endpoint and its key.
 	[JsonPropertyName("remove")]
 	public bool Remove { get; set; } = false;
+
+	// True when the models this enables should not go to the top of the roles: request_model turns on a model for one job, and
+	// the roles keep the models they use first. The wildcard still lists it.
+	[JsonPropertyName("addLast")]
+	public bool AddLast { get; set; } = false;
 }

@@ -250,6 +250,38 @@ public static class ToolFactory
 				});
 		}
 
+		// The models the endpoints offer, on or off, and asking the user for one that is off.
+		if (role.Tools.Contains("list_models") && orchestrator != null)
+		{
+			ToolConfig listTc = toolConfigs["list_models"];
+			Register(tools, "list_models", listTc.Description, Params(Opt("filter", "string", listTc.Parameters["filter"])),
+				(args, toolCallId, ct, transport, sessionId) =>
+				{
+					return Task.FromResult(Answer(toolCallId, orchestrator.ListModels(Str(args, "filter"))));
+				});
+		}
+
+		if (role.Tools.Contains("model_details") && orchestrator != null)
+		{
+			ToolConfig detailsTc = toolConfigs["model_details"];
+			Register(tools, "model_details", detailsTc.Description, Params(Req("model", "string", detailsTc.Parameters["model"])),
+				(args, toolCallId, ct, transport, sessionId) =>
+				{
+					return Task.FromResult(Answer(toolCallId, orchestrator.ModelDetails(Str(args, "model"))));
+				});
+		}
+
+		if (role.Tools.Contains("request_model") && orchestrator != null && session != null)
+		{
+			ToolConfig requestTc = toolConfigs["request_model"];
+			Register(tools, "request_model", requestTc.Description,
+				Params(Req("model", "string", requestTc.Parameters["model"]), Req("reason", "string", requestTc.Parameters["reason"]), Req("estimate", "string", requestTc.Parameters["estimate"])),
+				async (args, toolCallId, ct, transport, sessionId) =>
+				{
+					return Answer(toolCallId, await orchestrator.RequestModelAsync(session, Str(args, "model"), Str(args, "reason"), Str(args, "estimate"), ct));
+				});
+		}
+
 		// The native path needs only the session's own model, so the tool is exposed whenever the
 		// role names it. The MediaReader role serves the subagent path alone; when it is missing,
 		// that path reports so at call time rather than the tool silently vanishing.
@@ -498,12 +530,12 @@ public static class ToolFactory
 					{
 						Name        = "start_task",
 						Description = startTc.Description,
-						Parameters  = Params(Req("name", "string", startTc.Parameters["name"]), Req("prompt", "string", startTc.Parameters["prompt"]))
+						Parameters  = Params(Req("name", "string", startTc.Parameters["name"]), Req("prompt", "string", startTc.Parameters["prompt"]), Opt("model", "string", startTc.Parameters["model"]))
 					}
 				},
 				Handler = (args, toolCallId, ct, transport, sessionId, maxOutputTokens) =>
 				{
-					return Task.FromResult(StartTask(orchestrator, session, Str(args, "name"), Str(args, "prompt"), toolCallId));
+					return Task.FromResult(StartTask(orchestrator, session, Str(args, "name"), Str(args, "prompt"), Str(args, "model"), toolCallId));
 				}
 			});
 
@@ -671,6 +703,7 @@ public static class ToolFactory
 			});
 		}
 
+		RegisterClientTools(tools, role, roleService);
 		return tools.ToArray();
 	}
 
@@ -719,7 +752,7 @@ public static class ToolFactory
 	}
 
 	// A name left out is made from the prompt's first line, as Delegate does, rather than refused.
-	private static ToolResult StartTask(ISessionOrchestrator orchestrator, Session session, string name, string prompt, string toolCallId)
+	private static ToolResult StartTask(ISessionOrchestrator orchestrator, Session session, string name, string prompt, string model, string toolCallId)
 	{
 		string title = name.Replace('\r', ' ').Replace('\n', ' ').Trim();
 		int    line  = prompt.IndexOf('\n');
@@ -732,7 +765,7 @@ public static class ToolFactory
 		}
 		else
 		{
-			(bool ok, string text) = orchestrator.StartTask(session, title, prompt);
+			(bool ok, string text) = orchestrator.StartTask(session, title, prompt, model.Trim());
 			string started         = $"The task {text} has started and works on its own. You are told when it finishes; then call collect_tasks to read its report.";
 			result                 = ok
 				? new ToolResult(toolCallId,      started,     string.Empty, 0,           ToolDispatch.EstimateTokens(started))
@@ -869,6 +902,43 @@ public static class ToolFactory
 
 	// Registers a tool in the list, wrapping the handler with MeasureRawResult so output is always
 	// fit to the caller's token budget. Used only for tools whose handlers return raw ToolResults.
+	// The role's tools that the agent does not have but a roles file defines in client_tools. A call goes to the client as
+	// {"kind":"client-tool","sessionId","name","arguments"} and answers "OK" at once. Every parameter is a required string. A
+	// client tool named like a built-in one is ignored.
+	private static void RegisterClientTools(List<Tool> tools, Role role, RoleService? roleService)
+	{
+		Dictionary<string, ToolConfig> builtIn = ToolService.Defaults();
+		foreach (string name in role.Tools)
+		{
+			if (roleService != null && !builtIn.ContainsKey(name) && roleService.ClientTools.TryGetValue(name, out ToolConfig? config))
+			{
+				List<JsonObject> parameters = new List<JsonObject>();
+				foreach ((string parameter, string text) in config.Parameters)
+				{
+					parameters.Add(Req(parameter, "string", text));
+				}
+
+				string tool = name;
+				Register(tools, tool, config.Description, Params(parameters.ToArray()),
+					(args, toolCallId, ct, transport, sessionId) =>
+					{
+						JsonObject frame = new JsonObject { ["kind"] = "client-tool", ["sessionId"] = sessionId, ["name"] = tool, ["arguments"] = args.DeepClone() };
+						transport.Config(sessionId, frame.ToJsonString());
+						return Task.FromResult(new ToolResult(toolCallId, "OK", string.Empty, 0, 1));
+					});
+			}
+		}
+	}
+
+	// A tool's text answer: one that starts with "Error:" is a failure.
+	private static ToolResult Answer(string toolCallId, string text)
+	{
+		bool failed = text.StartsWith("Error:", StringComparison.Ordinal);
+		return failed
+			? new ToolResult(toolCallId, string.Empty,         text, 1, Math.Max(1, ToolDispatch.EstimateTokens(text)))
+			: new ToolResult(toolCallId,         text, string.Empty, 0,              ToolDispatch.EstimateTokens(text));
+	}
+
 	private static void Register(List<Tool> tools, string name, string description, JsonObject parameters, Func<JsonObject, string, CancellationToken, ITransportServer, string, Task<ToolResult>> handler)
 	{
 		tools.Add(new Tool

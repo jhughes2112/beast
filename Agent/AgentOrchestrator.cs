@@ -50,6 +50,9 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// Runs host_command on the user's machine through the client, after HallMonitor's judgment.
 	private HostCommands? _hostCommands;
 
+	// request_model's questions to the user, and their answers.
+	private ModelRequests? _modelRequests;
+
 	// Set by the client's /unattended (beast -p): nobody watches the session list, so roots are not named.
 	private volatile bool _unattended;
 
@@ -98,6 +101,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 
 		_roleService.Reload();
 		_settings.LoadSettings();
+		_registry.UseCatalogStore(CatalogStore.DefaultPath);
 		_registry.LoadFromConfigs(_settings, _roleService);
 		await _registry.LoadAutoProvidersAsync(_settings, ct);
 		Console.Error.WriteLine($"[Startup] model catalogs: {startup.ElapsedMilliseconds} ms");
@@ -110,7 +114,8 @@ public class AgentOrchestrator : ISessionOrchestrator
 		DecisionMemory memory = new DecisionMemory(DecisionMemory.DefaultPath);
 		_hallMonitor          = new HallMonitor(_roleService, _registry, memory,
 			new HallMonitorCalibration(HallMonitorCalibration.DefaultPath, memory, SendCalibrationStatus, ct));
-		_hostCommands = new HostCommands(_hallMonitor, _settings, _transport);
+		_hostCommands  = new HostCommands(_hallMonitor, _settings, _transport);
+		_modelRequests = new ModelRequests(_transport);
 
 		Session initial = LoadOrCreateSession();
 		RegisterSession(initial);
@@ -231,7 +236,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 	{
 		string roleName = role.Name;
 
-		(Session? subSession, string error) = CreateChild(parent, role, displayName, prompt, maxWorkTurns, callRole);
+		(Session? subSession, string error) = CreateChild(parent, role, displayName, prompt, maxWorkTurns, callRole, string.Empty);
 		if (subSession == null)
 		{
 			return (false, error, 0);
@@ -309,7 +314,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 
 	// Builds, registers and seeds a child session under parent, ready for a handler. Null with the reason
 	// when it cannot start.
-	private (Session? child, string error) CreateChild(Session parent, Role role, string? displayName, string prompt, int maxWorkTurns, bool callRole)
+	private (Session? child, string error) CreateChild(Session parent, Role role, string? displayName, string prompt, int maxWorkTurns, bool callRole, string model)
 	{
 		string roleName = role.Name;
 
@@ -331,11 +336,17 @@ public class AgentOrchestrator : ISessionOrchestrator
 			return (null, $"Role '{roleName}' produces {role.Produces}, not text, so it cannot run as a subagent.");
 		}
 
+		// A named model must be the one that runs: a quiet fallback to another would spend what the user did not agree to.
 		long?       seed    = _registry.SeedOf(parent);
-		LlmService? service = _registry.CreateService(role, string.Empty, 0, false, seed);
+		LlmService? service = _registry.CreateService(role, model, 0, false, seed);
 		if (service == null)
 		{
 			return (null, $"No model available for role '{roleName}'.");
+		}
+
+		if (model.Length > 0 && !string.Equals(service.Model.ConfigId, model, StringComparison.OrdinalIgnoreCase))
+		{
+			return (null, $"Model '{model}' cannot run this: it is off, unreachable, or not one the {roleName} role takes. Call list_models, and request_model for one that is off.");
 		}
 
 		// Its protocol has no seed to pass on, so this part of the run can differ.
@@ -426,7 +437,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		}
 		else
 		{
-			(Session? child, string error) = CreateChild(parent, role, $"{role.Name} {name}", prompt, maxWorkTurns, false);
+			(Session? child, string error) = CreateChild(parent, role, $"{role.Name} {name}", prompt, maxWorkTurns, false, string.Empty);
 			if (child == null)
 			{
 				started = (false, error);
@@ -452,7 +463,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// Starts a task under parent: a child of the client's task role in the same folder, which reports into a task slot of its
 	// own. Any number can be out at once, beside the mailbox. ok false with the reason when it could not start; otherwise text
 	// is the task's name.
-	public (bool ok, string text) StartTask(Session parent, string name, string prompt)
+	public (bool ok, string text) StartTask(Session parent, string name, string prompt, string model)
 	{
 		(bool ok, string text) started;
 		Role? role = _roleService.TaskRole.Length > 0 ? _roleService.GetRole(_roleService.TaskRole) : null;
@@ -462,7 +473,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		}
 		else
 		{
-			(Session? child, string error) = CreateChild(parent, role, name, prompt, 0, false);
+			(Session? child, string error) = CreateChild(parent, role, name, prompt, 0, false, model);
 			if (child == null)
 			{
 				started = (false, error);
@@ -483,6 +494,81 @@ public class AgentOrchestrator : ISessionOrchestrator
 		return started;
 	}
 
+	// ---- Models the assistant may look up and ask for ----
+
+	public string ListModels(string filter)
+	{
+		return ModelDirectory.List(ModelDirectory.Entries(_settings.Settings, _registry), filter.Trim());
+	}
+
+	public string ModelDetails(string model)
+	{
+		(ModelEntry? entry, string error) = ModelDirectory.Find(ModelDirectory.Entries(_settings.Settings, _registry), model.Trim());
+		string details                    = error;
+		if (entry != null)
+		{
+			List<string> roles = new List<string>();
+			foreach (Role role in _roleService.Roles.Values)
+			{
+				if (ContainsIgnoreCase(role.Models, entry.Id))
+				{
+					roles.Add(role.Name);
+				}
+			}
+
+			details = ModelDirectory.Details(entry, roles);
+		}
+
+		return details;
+	}
+
+	// Asks the user to turn a model on, and on a yes queues the settings change like the models page's: the model joins the
+	// roles that take every model, after the ones they use first, from the reload on.
+	public async Task<string> RequestModelAsync(Session session, string model, string reason, string estimate, CancellationToken ct)
+	{
+		(ModelEntry? entry, string error) = ModelDirectory.Find(ModelDirectory.Entries(_settings.Settings, _registry), model.Trim());
+		AutoProviderConfig? endpoint      = entry != null ? FindAutoEndpoint(entry.BaseUrl) : null;
+		string              result        = error;
+		if (entry != null && entry.Enabled)
+		{
+			result = $"{entry.Id} is already on.";
+		}
+		else if (entry != null && (entry.Manual || endpoint == null))
+		{
+			result = $"{entry.Id} is in a hand-written provider: ask the user to turn it on in settings.json.";
+		}
+		else if (entry != null && (_modelRequests == null || !await _modelRequests.AskAsync(session.Id, entry, reason.Trim(), estimate.Trim(), ct)))
+		{
+			result = $"The user said no to {entry.Id}. Do not ask for it again for this job.";
+		}
+		else if (entry != null && endpoint != null)
+		{
+			// A copy of the endpoint's settings, so the live ones change only through the apply.
+			ConfigApplyPayload apply = JsonSerializer.Deserialize(JsonSerializer.Serialize(new ConfigApplyPayload { BaseUrl = endpoint.BaseUrl, ApiKey = endpoint.ApiKey, Models = endpoint.Models },
+				BeastJson.Compact.ConfigApplyPayload), BeastJson.Compact.ConfigApplyPayload)!;
+			AutoModelConfig? configured = null;
+			foreach (AutoModelConfig candidate in apply.Models)
+			{
+				configured = string.Equals(candidate.Id, entry.Id, StringComparison.OrdinalIgnoreCase) ? candidate : configured;
+			}
+
+			if (configured != null)
+			{
+				configured.Enabled = true;
+			}
+			else
+			{
+				apply.Models.Add(new AutoModelConfig { Id = entry.Id, Enabled = true });
+			}
+
+			apply.AddLast = true;
+			_slowCommands.Writer.TryWrite((session.Id, $"/config-apply {JsonSerializer.Serialize(apply, BeastJson.Compact.ConfigApplyPayload)}"));
+			result = $"The user turned {entry.Id} on. It is ready in a few seconds, after the settings reload. To run a job on it, give start_task model \"{entry.Id}\".";
+		}
+
+		return result;
+	}
+
 	// A task the client starts, not a chat: a child of the task role under the newest root, which no chat waits on. Its end
 	// reaches only the client, as a task-report frame; the root's conversation is not told. Not resumed after a restart.
 	public (bool ok, string text) StartClientTask(string name, string prompt)
@@ -498,7 +584,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		}
 		else
 		{
-			(Session? child, string error) = CreateChild(root, role, name, prompt, 0, false);
+			(Session? child, string error) = CreateChild(root, role, name, prompt, 0, false, string.Empty);
 			if (child == null)
 			{
 				started = (false, error);
@@ -1379,11 +1465,13 @@ public class AgentOrchestrator : ISessionOrchestrator
 		return GlobalCommands.Contains(verb);
 	}
 
-	// The global commands that can take long: catalog fetches, endpoint probes, git on the workspace, or file deletes on the
-	// state folder. They go to the slow-command worker.
+	// The global commands that can take long (catalog fetches, endpoint probes, git on the workspace, file deletes on the state
+	// folder) go to the slow-command worker, and so does every command that reads or changes the configuration: a client asks
+	// for the roles or endpoints right after an apply, and the answer must come after the apply.
 	private static readonly HashSet<string> SlowGlobalCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 	{
-		"finish", "reload", "delete-session", "config-apply", "config-search-apply", "config-role-apply"
+		"finish", "reload", "delete-session", "config-apply", "config-search-apply", "config-role-apply", "config-endpoint-move",
+		"config-hallmonitor", "config-endpoints", "config-roles"
 	};
 
 	private static bool IsSlowGlobalCommand(string text)
@@ -1419,7 +1507,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		// Only the command's name goes to the log: a config apply carries API keys.
 		int    space                 = text.IndexOfAny(new char[] { ' ', '\n' });
 		string verb                  = space >= 0 ? text.Substring(0, space) : text;
-		using Watchdog.Scope watched = Watchdog.Watch($"global command {verb}");
+		using Watchdog.Scope watched = Watchdog.Watch($"global command {verb}", Watchdog.kQuick);
 		try
 		{
 			await HandleGlobalCommandAsync(sessionId, text, ct);
@@ -1461,6 +1549,12 @@ public class AgentOrchestrator : ISessionOrchestrator
 
 			// A running host_command's output, exit or approval coming back from the client.
 			if (content.StartsWith("/host-", StringComparison.Ordinal) && _hostCommands != null && _hostCommands.HandleInbound(content))
+			{
+				continue;
+			}
+
+			// The user's answer to a request_model question.
+			if (_modelRequests != null && _modelRequests.HandleInbound(content))
 			{
 				continue;
 			}
@@ -1823,7 +1917,8 @@ public class AgentOrchestrator : ISessionOrchestrator
 				string    label = string.Empty;
 				if (model != null)
 				{
-					label             = $"in:${model.Config.Cost.Input:0.00} out:${model.Config.Cost.Output:0.00}";
+					bool free         = model.Config.Cost.Input == 0m && model.Config.Cost.Output == 0m;
+					label             = free ? "free" : $"in:${model.Config.Cost.Input:0.00} out:${model.Config.Cost.Output:0.00}";
 					string modalities = string.Empty;
 					foreach (string input in model.Config.Input)
 					{
@@ -1844,7 +1939,8 @@ public class AgentOrchestrator : ISessionOrchestrator
 						label += "  →" + string.Join(",", model.Config.Output);
 					}
 				}
-				info.Models.Add(new ConfigRoleModel { Id = modelId, Label = label, Available = model != null });
+				string shown = model != null && model.Config.Name.Length > 0 ? model.Config.Name : modelId;
+				info.Models.Add(new ConfigRoleModel { Id = modelId, Name = shown, Label = label, Available = model != null });
 			}
 			payload.Roles.Add(info);
 		}
@@ -2036,6 +2132,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 				{
 					Id               = d.Id,
 					Name             = d.Name,
+					Summary          = d.Summary,
 					ContextWindow    = d.ContextWindow,
 					MaxOutputTokens  = d.MaxOutputTokens,
 					CostInput        = d.CostInput,
@@ -2293,13 +2390,39 @@ public class AgentOrchestrator : ISessionOrchestrator
 					removed.Add(id);
 				}
 			}
+			if (payload.AddLast)
+			{
+				added.Clear();
+			}
+
 			if (added.Count > 0 || removed.Count > 0)
 			{
 				_roleService.ApplyModelEnablement(added, removed);
 			}
 
+			// The client's model triggers hear which models this apply turned on and off.
+			JsonArray turnedOn  = new JsonArray();
+			JsonArray turnedOff = new JsonArray();
+			foreach (string id in nowEnabled)
+			{
+				if (!ContainsIgnoreCase(previouslyEnabled, id))
+				{
+					turnedOn.Add((JsonNode?)JsonValue.Create(id));
+				}
+			}
+
+			foreach (string id in previouslyEnabled)
+			{
+				if (!ContainsIgnoreCase(nowEnabled, id))
+				{
+					turnedOff.Add((JsonNode?)JsonValue.Create(id));
+				}
+			}
+
 			bool reloaded = await ReloadConfigurationAsync(sessionId, ct);
-			_transport.Config(sessionId, reloaded ? "{\"kind\":\"applied\"}" : "{\"kind\":\"apply-failed\"}");
+			_transport.Config(sessionId, reloaded
+				? new JsonObject { ["kind"] = "applied", ["enabled"] = turnedOn, ["disabled"] = turnedOff }.ToJsonString()
+				: "{\"kind\":\"apply-failed\"}");
 			if (reloaded)
 			{
 				_transport.Status(sessionId, $"Saved {payload.Models.Count} enabled model(s) for {payload.BaseUrl}.");

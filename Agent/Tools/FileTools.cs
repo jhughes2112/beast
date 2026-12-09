@@ -209,8 +209,16 @@ public static class FileTools
 						if (exactIdx >= 0)
 						{
 							string newContent = fileContent.Substring(0, exactIdx) + replacement + fileContent.Substring(exactIdx + oldText.Length);
-							await WriteTextAsync(fullPath, newContent, cts.Token);
-							result = new ToolResult(toolCallId, BuildEditEcho(newContent, exactIdx, oldText, replacement), string.Empty, 0, 0);
+							string tooLong    = MemoryFiles.RefuseLong(fullPath, newContent);
+							if (tooLong.Length > 0)
+							{
+								result = new ToolResult(toolCallId, string.Empty, tooLong, 1, 0);
+							}
+							else
+							{
+								await WriteTextAsync(fullPath, newContent, cts.Token);
+								result = new ToolResult(toolCallId, BuildEditEcho(newContent, exactIdx, oldText, replacement), string.Empty, 0, 0);
+							}
 						}
 						else
 						{
@@ -253,8 +261,16 @@ public static class FileTools
 									// differ from the model's old_text. Diff against what was really there.
 									string removedText = fileContent.Substring(origStart, origEnd - origStart);
 									string newContent  = fileContent.Substring(        0,           origStart) + replacement + fileContent.Substring(origEnd);
-									await WriteTextAsync(fullPath, newContent, cts.Token);
-									result = new ToolResult(toolCallId, BuildEditEcho(newContent, origStart, removedText, replacement), string.Empty, 0, 0);
+									string tooLong     = MemoryFiles.RefuseLong(fullPath, newContent);
+									if (tooLong.Length > 0)
+									{
+										result = new ToolResult(toolCallId, string.Empty, tooLong, 1, 0);
+									}
+									else
+									{
+										await WriteTextAsync(fullPath, newContent, cts.Token);
+										result = new ToolResult(toolCallId, BuildEditEcho(newContent, origStart, removedText, replacement), string.Empty, 0, 0);
+									}
 								}
 								else
 								{
@@ -479,6 +495,10 @@ public static class FileTools
 		else if (confined == null)
 		{
 			result = new ToolResult(toolCallId, string.Empty, denied, 1, 0);
+		}
+		else if (MemoryFiles.RefuseLong(confined, content ?? string.Empty).Length > 0)
+		{
+			result = new ToolResult(toolCallId, string.Empty, MemoryFiles.RefuseLong(confined, content ?? string.Empty), 1, 0);
 		}
 		else
 		{

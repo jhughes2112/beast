@@ -188,6 +188,66 @@ public class LlmRegistry
 	// its models stay usable instead of vanishing because of a transient outage.
 	private readonly ConcurrentDictionary<string, List<DiscoveredModel>> _catalogCache = new(StringComparer.OrdinalIgnoreCase);
 
+	// The file the catalogs are kept in across runs (CatalogStore), "" to keep them in memory only. With a saved catalog, a start
+	// waits this long for the fresh one, then serves the saved one and lets the fetch finish behind it.
+	private       string _catalogPath        = string.Empty;
+	private const int    kSavedCatalogWaitMs = 5000;
+
+	// Keeps the catalogs in this file across runs, and takes the saved ones now as the last-known catalogs.
+	public void UseCatalogStore(string path)
+	{
+		_catalogPath = path;
+		foreach ((string baseUrl, List<DiscoveredModel> models) in CatalogStore.Load(path))
+		{
+			_catalogCache.TryAdd(baseUrl, models);
+		}
+	}
+
+	private void SaveCatalog(string baseUrl, List<DiscoveredModel> models)
+	{
+		if (_catalogPath.Length > 0)
+		{
+			CatalogStore.Save(_catalogPath, new Dictionary<string, List<DiscoveredModel>> { [baseUrl] = models });
+		}
+	}
+
+	// The fetch's catalog, or the saved one when there is one and the fetch is still running after kSavedCatalogWaitMs. Fresh is
+	// false for the saved one; the fetch then records its catalog when it ends, for the next start and the next /config.
+	private async Task<(List<DiscoveredModel> Models, string Error, bool Fresh)> FetchOrSavedAsync(string baseUrl, Task<(List<DiscoveredModel> Models, string Error)> fetch, CancellationToken ct)
+	{
+		(List<DiscoveredModel> Models, string Error, bool Fresh) result;
+		if (_catalogCache.TryGetValue(baseUrl, out List<DiscoveredModel>? saved) && await Task.WhenAny(fetch, Task.Delay(kSavedCatalogWaitMs, ct)) != fetch)
+		{
+			Console.Error.WriteLine($"[LlmRegistry] {baseUrl}: catalog fetch still running; using the saved catalog while it finishes.");
+			_      = RecordWhenFetchedAsync(baseUrl, fetch);
+			result = (saved, string.Empty, false);
+		}
+		else
+		{
+			(List<DiscoveredModel> models, string error) = await fetch;
+			result = (models, error, true);
+		}
+
+		return result;
+	}
+
+	private async Task RecordWhenFetchedAsync(string baseUrl, Task<(List<DiscoveredModel> Models, string Error)> fetch)
+	{
+		try
+		{
+			(List<DiscoveredModel> models, string error) = await fetch;
+			if (error.Length == 0 && models.Count > 0)
+			{
+				_catalogCache[baseUrl] = models;
+				SaveCatalog(baseUrl, models);
+				Console.Error.WriteLine($"[LlmRegistry] {baseUrl}: the late catalog arrived and is saved; it applies from the next reload.");
+			}
+		}
+		catch (OperationCanceledException)
+		{
+		}
+	}
+
 	// Loads manually-configured models from settings. Call this first, then LoadAutoProvidersAsync,
 	// then ExpandRoleWildcards, then ProbeEndpointsAsync. Models already in _availability keep
 	// their existing down/rate-limit state across reloads.
@@ -243,20 +303,25 @@ public class LlmRegistry
 				continue;
 			}
 
-			fetches.Add((provider, ModelCatalog.FetchAsync(provider.BaseUrl, provider.ApiKey, ct)));
+			fetches.Add((provider, WatchedFetchAsync(provider.BaseUrl, provider.ApiKey, ct)));
 		}
 
 		foreach ((AutoProviderConfig provider, Task<(List<DiscoveredModel> Models, string Error)> fetch) in fetches)
 		{
-			(List<DiscoveredModel> discovered, string error) = await fetch;
+			(List<DiscoveredModel> discovered, string error, bool fresh) = await FetchOrSavedAsync(provider.BaseUrl, fetch, ct);
 			if (ClaudeCode.IsEndpoint(provider.BaseUrl))
 			{
 				_ = ClaudeCode.UpdateInBackgroundAsync(ct);
 			}
 
+			// The saved catalog is already the cache's; only a fresh one is recorded.
 			if (error.Length == 0 && discovered.Count > 0)
 			{
-				_catalogCache[provider.BaseUrl] = discovered;
+				if (fresh)
+				{
+					_catalogCache[provider.BaseUrl] = discovered;
+					SaveCatalog(provider.BaseUrl, discovered);
+				}
 			}
 			else if (_catalogCache.TryGetValue(provider.BaseUrl, out List<DiscoveredModel>? cached))
 			{
@@ -311,6 +376,14 @@ public class LlmRegistry
 			}
 			_models = updated;
 		}
+	}
+
+	// One endpoint's catalog fetch, named in the container log while it runs long: a subscription's catalog starts its CLI, and
+	// a CLI that stalls holds up the whole start.
+	private static async Task<(List<DiscoveredModel> Models, string Error)> WatchedFetchAsync(string baseUrl, string apiKey, CancellationToken ct)
+	{
+		using Watchdog.Scope watched = Watchdog.Watch($"catalog fetch from {baseUrl}", Watchdog.kQuick);
+		return await ModelCatalog.FetchAsync(baseUrl, apiKey, ct);
 	}
 
 	// A service for settings that are not saved yet, to try them against the endpoint. Everything it
@@ -428,6 +501,7 @@ public class LlmRegistry
 	public void RecordCatalog(string baseUrl, List<DiscoveredModel> models)
 	{
 		_catalogCache[baseUrl] = models;
+		SaveCatalog(baseUrl, models);
 	}
 
 	// True when the model produces what the role needs. Every path that walks a role's models checks

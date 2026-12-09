@@ -1193,6 +1193,13 @@ public class SessionHandler
 			}
 		}
 
+		// A memory file another session changed since this one's prompt was made.
+		string memoryNotes = MemoryFiles.ChangeNotes(_activeSession.Id, _activeSession.SystemPrompt);
+		if (memoryNotes.Length > 0)
+		{
+			text.Append("\n\n").Append(memoryNotes);
+		}
+
 		_activeSession.Bundle.OnUserMessage(text.ToString(), attachments);
 
 		// Media the current model cannot take is a human decision, not something to work around.

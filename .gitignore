@@ -3,8 +3,6 @@
 .beast/
 package-lock.json
 
-# Beastmaster builds on Obol, which is private; its sources stay on this machine.
-/Beastmaster/
 
 # Build results
 /build/

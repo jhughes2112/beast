@@ -39,6 +39,8 @@ public class Program
 			MechanicalCompactionTests.Test(ctx);
 			ModelSettingsTests.Test(ctx);
 			ModelCatalogTests.Test(ctx);
+			MemoryFilesTests.Test(ctx);
+			await ClientToolsTests.TestAsync(ctx);
 			ProtocolSwitchTests.Test(ctx);
 			MediaToolResultTests.Test(ctx);
 			await ProtocolConformanceTests.TestAsync(ctx);
@@ -124,12 +126,21 @@ public class Program
 		// the agent's state, and the git control files.
 		Sandbox.Initialize(Environment.CurrentDirectory);
 
-		// --extra-folder <path>: one more folder the file tools may write, such as a client's bind for files it reads back.
-		string extraFolder = ArgValue(args, "--extra-folder");
-		if (extraFolder.Length > 0)
+		// --extra-folder <path>, any number of times: one more folder the file tools may write, such as a client's bind for files it
+		// reads back.
+		foreach (string extraFolder in ArgValues(args, "--extra-folder"))
 		{
 			Sandbox.AddExtraFolder(extraFolder);
 			Console.Error.WriteLine($"[Sandbox] extra folder: {extraFolder}");
+		}
+
+		// --memory-file <path>, any number of times: a file the model keeps across sessions, shown in its prompt (MemoryFiles).
+		MemoryFiles.Configure(ArgValues(args, "--memory-file"));
+
+		// --model-requests: the client shows request_model's question to the user, so the tool is offered.
+		if (Array.IndexOf(args, "--model-requests") >= 0)
+		{
+			ModelRequests.EnableClientAsks();
 		}
 
 		string mount = await Sandbox.MountWorkspaceAsync(cts.Token);
@@ -222,5 +233,20 @@ public class Program
 			}
 		}
 		return string.Empty;
+	}
+
+	// Every value that follows a "--flag value" startup argument given more than once, in order.
+	private static List<string> ArgValues(string[] args, string flag)
+	{
+		List<string> values = new List<string>();
+		for (int i = 0; i < args.Length - 1; i++)
+		{
+			if (args[i] == flag && args[i + 1].Length > 0)
+			{
+				values.Add(args[i + 1]);
+			}
+		}
+
+		return values;
 	}
 }

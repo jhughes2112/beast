@@ -12,7 +12,7 @@ using System.Text.Json.Serialization;
 // file is loaded over the defaults, so hand edits to a description or parameter take effect.
 public class ToolService
 {
-	private const int Version = 20;
+	private const int Version = 21;
 
 	private readonly string _toolsPath;
 
@@ -259,7 +259,22 @@ public class ToolService
 		tools["start_task"] = Cfg(
 			"Start a task: a new agent that works in this same folder on one job you describe, such as making a file, and reports back. This returns at once, and the task works on its own while you go on with the conversation. Several tasks can run at the same time. You are told when a task has finished, and collect_tasks gives you its report. The task has none of this conversation, so the prompt must stand alone.",
 			("name",   "What the task is doing, as the user sees it in the task list, such as \"Making a thumbnail of logo.png\". Short, in plain words."),
-			("prompt", "Everything the task needs to start without asking: the goal, the files to read and the files to write, and how to tell that it is done."));
+			("prompt", "Everything the task needs to start without asking: the goal, the files to read and the files to write, and how to tell that it is done."),
+			("model", "Optional. The id of the model the task runs on, from list_models; it must be on. Without it the task role picks. Prefer a free or local model when it can do the job."));
+
+		tools["list_models"] = Cfg(
+			"List every model the user's endpoints offer, on or off: its id, name, endpoint, price, context size, what it takes in and gives out, and a short summary. Local and free models cost nothing; a subscription plan uses the plan's limits; the rest cost money per token.",
+			("filter", "Optional. Only models whose id, name, endpoint or summary contains this text, such as \"image\" or \"openrouter\"."));
+
+		tools["model_details"] = Cfg(
+			"Everything known about one model: prices, context size, longest reply, inputs and outputs, reasoning efforts, and which roles list it.",
+			("model", "The model's id from list_models, or endpoint/id when two endpoints offer the same id."));
+
+		tools["request_model"] = Cfg(
+			"Ask the user to turn on a model that is off, for a job no model that is on can do well. The user sees the model, its price, your reason and your estimate, and answers yes or no; this waits for the answer. A yes turns the model on for every chat. Never ask again for a model the user refused for this job.",
+			("model", "The model's id from list_models, or endpoint/id when two endpoints offer the same id."),
+			("reason",   "Why this job needs it, in one plain sentence the user reads, such as \"To read the scanned receipts, which the local model cannot see.\""),
+			("estimate", "What the job will likely cost on it, in money, such as \"about $0.40 for 30 receipts\", or \"uses the ChatGPT plan's limit\" for a plan, or \"free\"."));
 
 		tools["collect_tasks"] = Cfg(
 			"Read the reports of every task that has finished since you last called this, once you have been told one is ready. Tasks still working are listed by name.");

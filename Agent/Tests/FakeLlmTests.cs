@@ -913,9 +913,24 @@ public static class FakeLlmTests
 			return (false, "no subagents in this test");
 		}
 
-		public (bool ok, string text) StartTask(Session parent, string name, string prompt)
+		public (bool ok, string text) StartTask(Session parent, string name, string prompt, string model)
 		{
 			return (false, "no subagents in this test");
+		}
+
+		public string ListModels(string filter)
+		{
+			return string.Empty;
+		}
+
+		public string ModelDetails(string model)
+		{
+			return string.Empty;
+		}
+
+		public Task<string> RequestModelAsync(Session session, string model, string reason, string estimate, CancellationToken ct)
+		{
+			return Task.FromResult(string.Empty);
 		}
 
 		public (bool ok, string text) ContinueDelegate(Session parent, string message)
@@ -961,9 +976,24 @@ public static class FakeLlmTests
 			return (false, "no subagents in this test");
 		}
 
-		public (bool ok, string text) StartTask(Session parent, string name, string prompt)
+		public (bool ok, string text) StartTask(Session parent, string name, string prompt, string model)
 		{
 			return (false, "no subagents in this test");
+		}
+
+		public string ListModels(string filter)
+		{
+			return string.Empty;
+		}
+
+		public string ModelDetails(string model)
+		{
+			return string.Empty;
+		}
+
+		public Task<string> RequestModelAsync(Session session, string model, string reason, string estimate, CancellationToken ct)
+		{
+			return Task.FromResult(string.Empty);
 		}
 
 		public (bool ok, string text) ContinueDelegate(Session parent, string message)

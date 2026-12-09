@@ -12,15 +12,19 @@ public static class Watchdog
 	private static readonly TimeSpan kCheckInterval = TimeSpan.FromSeconds(5);
 	private static readonly TimeSpan kSlowPool      = TimeSpan.FromSeconds(1);
 
-	// An operation running longer than this is named in the log, and again each kRepeat after.
-	private static readonly TimeSpan kLongRunning = TimeSpan.FromMinutes(2);
-	private static readonly TimeSpan kRepeat      = TimeSpan.FromMinutes(1);
+	// How long the usual operations run before the log names them; each is named again every kRepeat after. A model reply or a
+	// build is often minutes long; a command or a catalog that should be quick is named sooner.
+	public static readonly  TimeSpan kModelRequest = TimeSpan.FromMinutes(2);
+	public static readonly  TimeSpan kShellCommand = TimeSpan.FromMinutes(2);
+	public static readonly  TimeSpan kQuick        = TimeSpan.FromSeconds(15);
+	private static readonly TimeSpan kRepeat       = TimeSpan.FromMinutes(1);
 
 	private sealed class Operation
 	{
-		public string What = string.Empty;
-		public long   Started;
-		public long   Reported;
+		public string   What = string.Empty;
+		public long     Started;
+		public long     Reported;
+		public TimeSpan After;
 	}
 
 	private static readonly object                      _lock    = new object();
@@ -46,14 +50,15 @@ public static class Watchdog
 		Console.Error.WriteLine($"[{DateTime.UtcNow:HH:mm:ss}] {text}");
 	}
 
-	// An operation that has started; End with the id it returns, in a finally.
-	public static long Begin(string what)
+	// An operation that has started, named in the log once it has run longer than after; End with the id it returns, in a
+	// finally.
+	public static long Begin(string what, TimeSpan after)
 	{
 		long id;
 		lock (_lock)
 		{
 			id           = ++_next;
-			_running[id] = new Operation { What = what, Started = Stopwatch.GetTimestamp() };
+			_running[id] = new Operation { What = what, Started = Stopwatch.GetTimestamp(), After = after };
 		}
 		return id;
 	}
@@ -74,9 +79,9 @@ public static class Watchdog
 		}
 	}
 
-	public static Scope Watch(string what)
+	public static Scope Watch(string what, TimeSpan after)
 	{
-		return new Scope(Begin(what));
+		return new Scope(Begin(what, after));
 	}
 
 	public static void End(long id)
@@ -150,7 +155,7 @@ public static class Watchdog
 			foreach ((long _, Operation op) in _running)
 			{
 				TimeSpan age = Stopwatch.GetElapsedTime(op.Started, now);
-				bool     due = op.Reported == 0 ? age >= kLongRunning : Stopwatch.GetElapsedTime(op.Reported, now) >= kRepeat;
+				bool     due = op.Reported == 0 ? age >= op.After : Stopwatch.GetElapsedTime(op.Reported, now) >= kRepeat;
 				if (due)
 				{
 					op.Reported = now;

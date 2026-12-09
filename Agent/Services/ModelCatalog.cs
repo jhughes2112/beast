@@ -11,8 +11,10 @@ using System.Threading.Tasks;
 // loader falls back to conservative defaults when nothing was ever supplied.
 public class DiscoveredModel
 {
-	public string Id              { get; set; } = string.Empty;
-	public string Name            { get; set; } = string.Empty;
+	public string Id   { get; set; } = string.Empty;
+	public string Name { get; set; } = string.Empty;
+	// A few words on what the model is for ("fast cheap coder"), from a catalog entry's "summary"; "" when it has none.
+	public string Summary         { get; set; } = string.Empty;
 	public int    ContextWindow   { get; set; } = 0;
 	public int    MaxOutputTokens { get; set; } = 0;
 	// Per-million-token USD; -1 = unknown.
@@ -346,6 +348,7 @@ public static class ModelCatalog
 		DiscoveredModel model = new DiscoveredModel();
 		model.Id              = entry["id"]?.GetValue<string>() ?? entry["name"]?.GetValue<string>() ?? string.Empty;
 		model.Name            = entry["display_name"]?.GetValue<string>() ?? entry["name"]?.GetValue<string>() ?? model.Id;
+		model.Summary         = entry["summary"] is JsonValue summary && summary.TryGetValue(out string? words) ? words.Trim() : string.Empty;
 
 		// Release date: OpenAI-style catalogs carry epoch seconds in "created"; Anthropic uses an
 		// RFC3339 "created_at". Unknown stays 0 and sorts to the alphabetical tail.

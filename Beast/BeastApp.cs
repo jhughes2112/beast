@@ -100,6 +100,9 @@ public class BeastApp : IAsyncDisposable
 	// Display names announced by the agent via SessionAnnounce frames, keyed by session ID.
 	private readonly Dictionary<string, string> _sessionDisplayNames = new Dictionary<string, string>(StringComparer.Ordinal);
 
+	// The client tools the model called that Beast does not run, each reported once.
+	private readonly HashSet<string> _unrunClientTools = new HashSet<string>(StringComparer.Ordinal);
+
 	// Read loop state
 	private Task?                    _readTask;
 	private CancellationTokenSource? _readCts;
@@ -585,6 +588,30 @@ state.StatsContextTokens, state.StatsCachedTokens);
 	}
 
 	// Pushes the current session list and counts to the display.
+	// A call to a client tool (a roles file's client_tools). Beast runs none, so the first call of each name says so on the
+	// status line instead of vanishing; the agent has already answered the model.
+	private void OnClientTool(string json)
+	{
+		string name = "";
+		try
+		{
+			using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(json);
+			if (doc.RootElement.TryGetProperty("name", out System.Text.Json.JsonElement value) && value.ValueKind == System.Text.Json.JsonValueKind.String)
+			{
+				name = value.GetString() ?? "";
+			}
+		}
+		catch (System.Text.Json.JsonException)
+		{
+			// A frame Beast cannot read names no tool.
+		}
+
+		if (_unrunClientTools.Add(name))
+		{
+			_display.SetStatus($"The model called the client tool '{name}', which Beast does not run. Remove it from roles.json to stop offering it.");
+		}
+	}
+
 	private void NotifySessionList()
 	{
 		SessionTree.NotifySessionList(_sessions, _busySessions, _sessionDisplayNames, _activeSessionId, _display);
@@ -933,13 +960,18 @@ state.StatsContextTokens, state.StatsCachedTokens);
 
 			case FrameType.Config:
 				// The agent's report of whether a session is paused and whether Play could continue it; otherwise a
-				// host_command to run or stop here, or a /config flow payload for the picker overlay or a popup.
+				// client tool Beast does not run, a host_command to run or stop here, or a /config flow payload for the picker overlay
+				// or a popup.
 				// Never rendered in the transcript.
 				if (content.Contains("\"kind\":\"session-state\"", StringComparison.Ordinal))
 				{
 					session.Paused      = content.Contains("\"paused\":true",      StringComparison.Ordinal);
 					session.CanContinue = content.Contains("\"canContinue\":true", StringComparison.Ordinal);
 					NotifySessionList();
+				}
+				else if (content.Contains("\"kind\":\"client-tool\"", StringComparison.Ordinal))
+				{
+					OnClientTool(content);
 				}
 				else if (_hostRunner == null || !_hostRunner.OnConfigFrame(effectiveId, content))
 				{

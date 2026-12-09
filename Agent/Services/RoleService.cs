@@ -13,6 +13,10 @@ public class RoleService
 {
 	public Dictionary<string, Role> Roles { get; private set; } = new(StringComparer.OrdinalIgnoreCase);
 
+	// The client_tools of every roles file, a later layer's definition winning: tools the agent does not have, which a role
+	// lists by name and whose calls go to the client.
+	public Dictionary<string, ToolConfig> ClientTools { get; private set; } = new Dictionary<string, ToolConfig>();
+
 	// Bump whenever a default role's prompts or tools change. A home roles.json written by an older
 	// build is then regenerated from the new defaults — the file would otherwise shadow them forever —
 	// keeping each role's model order and any custom roles, with the old copy saved as roles.json.bak.
@@ -54,6 +58,9 @@ public class RoleService
 	// before the registry expands '*'. Saving works from this: the merged set would absorb a
 	// repository's overrides into the home file, and the expanded set would bake in today's models.
 	private Dictionary<string, Role> _rawHomeRoles = new(StringComparer.OrdinalIgnoreCase);
+
+	// The home file's client tools, written back with it so a save of the home roles keeps them.
+	private Dictionary<string, ToolConfig> _homeClientTools = new Dictionary<string, ToolConfig>();
 
 	// This session's own model priorities, set by /role: role name to the model ids in the order the user
 	// put them. Only order: which models a role has always comes from the roles.json files, so a model added
@@ -204,6 +211,10 @@ public class RoleService
 
 		[JsonPropertyName("subagents")]
 		public List<Role> Subagents { get; set; } = new List<Role>();
+
+		// Tools the client runs, by name: a role lists the name in its tools, and a call goes to the client as a frame.
+		[JsonPropertyName("client_tools")]
+		public Dictionary<string, ToolConfig> ClientTools { get; set; } = new Dictionary<string, ToolConfig>();
 	}
 
 	// A role with no models of its own is a job for the Summarizer (FileSubagent, WebSearch): it holds
@@ -228,12 +239,32 @@ public class RoleService
 			role = role.WithSystemPrompt($"{role.SystemPrompt}\n\n{_clientPrompt}");
 		}
 
+		// The memory files as they are now, for the roles that can keep them up to date. A session keeps the prompt it began with;
+		// later changes reach it as notes (MemoryFiles.ChangeNotes).
+		if (role != null && role.Tools.Contains("write_file") && MemoryFiles.Paths.Count > 0)
+		{
+			role = role.WithSystemPrompt($"{role.SystemPrompt}\n\n{MemoryFiles.PromptSection()}");
+		}
+
 		// Every role that can write files can call the configured model endpoints, in Beast and in Beastmaster alike. A read-only
 		// helper never spends money on an endpoint.
 		if (role != null && role.Tools.Contains("write_file") && !role.Tools.Contains("call_endpoint"))
 		{
 			List<string> tools = new List<string>(role.Tools) { "call_endpoint" };
 			role               = role.WithTools(tools);
+		}
+
+		// The roles that can write files can look up the models, and ask the user for one that is off when the client can show the
+		// question. Fixed for the process, so each session's tool list is stable.
+		if (role != null && role.Tools.Contains("write_file") && !role.Tools.Contains("list_models"))
+		{
+			List<string> tools = new List<string>(role.Tools) { "list_models", "model_details" };
+			if (ModelRequests.ClientAsks)
+			{
+				tools.Add("request_model");
+			}
+
+			role = role.WithTools(tools);
 		}
 
 		// With a task role, every role with tools can start tasks. Fixed for the process, so each session's tool list is stable;
@@ -344,7 +375,8 @@ public class RoleService
 		// Build the new set aside and swap it in only when the whole load succeeds: a malformed
 		// roles.json throws out of ApplyRolesFromFile, leaving the PREVIOUS configuration active —
 		// not a half-cleared dictionary of built-in defaults.
-		Dictionary<string, Role> fresh = new Dictionary<string, Role>(StringComparer.OrdinalIgnoreCase);
+		Dictionary<string, Role>       fresh       = new Dictionary<string, Role>(StringComparer.OrdinalIgnoreCase);
+		Dictionary<string, ToolConfig> clientTools = new Dictionary<string, ToolConfig>();
 
 		// Build the in-code defaults first; they are authoritative and versioned with the build. The
 		// Agents block holds the Agent-kind roles, the Subagents block the Subagent-kind ones.
@@ -369,18 +401,19 @@ public class RoleService
 		// when missing, then layered over them.
 		if (!File.Exists(_homeDirRolesPath))
 		{
-			WriteRolesFile(_homeDirRolesPath, defaults);
+			WriteRolesFile(_homeDirRolesPath, defaults, new Dictionary<string, ToolConfig>());
 		}
 		else
 		{
-			ApplyHomeRoles(defaults, fresh);
+			ApplyHomeRoles(defaults, fresh, clientTools);
 		}
 
 		// Snapshot the HOME-scope view (defaults + home file) BEFORE the project layer merges in.
 		// Saving works from this: writing the merged set to the home file would promote a repo's
 		// project-specific prompts into every project's configuration. Pre-'*'-expansion too, so a
 		// wildcard survives an edit instead of baking in today's model list.
-		_rawHomeRoles = new Dictionary<string, Role>(fresh, StringComparer.OrdinalIgnoreCase);
+		_rawHomeRoles    = new Dictionary<string, Role>(fresh, StringComparer.OrdinalIgnoreCase);
+		_homeClientTools = new Dictionary<string, ToolConfig>(clientTools);
 
 		// A project roles.json is an override layer on top: useful for a repo that genuinely needs
 		// its own prompts, and applied last so it wins.
@@ -389,7 +422,7 @@ public class RoleService
 			RolesFile? projectFile = ReadRolesFile(_workDirRolesPath);
 			if (projectFile != null)
 			{
-				ApplyRolesFile(projectFile, fresh);
+				ApplyRolesFile(projectFile, fresh, clientTools);
 			}
 		}
 
@@ -399,13 +432,14 @@ public class RoleService
 			RolesFile? clientFile = ReadRolesFile(_clientRolesPath);
 			if (clientFile != null)
 			{
-				ApplyRolesFile(clientFile, fresh);
+				ApplyRolesFile(clientFile, fresh, clientTools);
 			}
 		}
 
 		// Published as a single reference swap: a reader racing a reload sees the complete old set
 		// or the complete new one, never a half-filled dictionary mid-rebuild.
-		Roles = Published(fresh);
+		Roles       = Published(fresh);
+		ClientTools = clientTools;
 	}
 
 	// Sets one role's model order for this session (see _sessionOrder) and reloads. The roles.json files are
@@ -529,7 +563,7 @@ public class RoleService
 			}
 		}
 
-		return changed && WriteRolesFile(_homeDirRolesPath, all);
+		return changed && WriteRolesFile(_homeDirRolesPath, all, _homeClientTools);
 	}
 
 	private bool UpdateProjectRolesEnablement(List<(string Id, List<string> Outputs)> added, List<string> removedIds)
@@ -577,9 +611,9 @@ public class RoleService
 	// Serializes the current role set into roles.json, splitting it into the Agents and Subagents blocks
 	// by kind. The kind itself is not written — the block a role sits in carries it. Returns false when
 	// the write failed (logged here), so a save path never reports success for a file left unchanged.
-	private static bool WriteRolesFile(string path, IReadOnlyList<Role> roles)
+	private static bool WriteRolesFile(string path, IReadOnlyList<Role> roles, Dictionary<string, ToolConfig> clientTools)
 	{
-		RolesFile file = new RolesFile { Version = RolesVersion };
+		RolesFile file = new RolesFile { Version = RolesVersion, ClientTools = clientTools };
 		foreach (Role role in roles)
 		{
 			if (role.Kind == RoleKind.Agent)
@@ -648,9 +682,9 @@ public class RoleService
 		return file;
 	}
 
-	// Assigns each block's roles over the in-code defaults in the target dictionary. Each role's kind
-	// comes from the block it appears in, not the file, so it is reconstructed here.
-	private static void ApplyRolesFile(RolesFile file, Dictionary<string, Role> target)
+	// Assigns each block's roles over the in-code defaults in the target dictionary, and the file's client tools over the earlier
+	// layers'. Each role's kind comes from the block it appears in, not the file, so it is reconstructed here.
+	private static void ApplyRolesFile(RolesFile file, Dictionary<string, Role> target, Dictionary<string, ToolConfig> clientTools)
 	{
 		foreach (Role role in file.Agents)
 		{
@@ -661,12 +695,17 @@ public class RoleService
 		{
 			AssignRole(target, role, RoleKind.Subagent);
 		}
+
+		foreach ((string name, ToolConfig tool) in file.ClientTools)
+		{
+			clientTools[name] = tool;
+		}
 	}
 
 	// Layers the home file over the defaults. A file from an older build is regenerated instead: the
 	// new defaults win, the user's model order and custom roles carry over, and the old file is kept
 	// as roles.json.bak.
-	private void ApplyHomeRoles(Role[] defaults, Dictionary<string, Role> target)
+	private void ApplyHomeRoles(Role[] defaults, Dictionary<string, Role> target, Dictionary<string, ToolConfig> clientTools)
 	{
 		RolesFile? file = ReadRolesFile(_homeDirRolesPath);
 		if (file != null && file.Version != RolesVersion)
@@ -682,7 +721,12 @@ public class RoleService
 				Console.Error.WriteLine($"WARNING: Could not back up roles.json before regenerating it: {ex.Message}");
 			}
 
-			WriteRolesFile(_homeDirRolesPath, migrated);
+			WriteRolesFile(_homeDirRolesPath, migrated, file.ClientTools);
+			foreach ((string name, ToolConfig tool) in file.ClientTools)
+			{
+				clientTools[name] = tool;
+			}
+
 			foreach (Role role in migrated)
 			{
 				target[role.Name] = role;
@@ -690,7 +734,7 @@ public class RoleService
 		}
 		else if (file != null)
 		{
-			ApplyRolesFile(file, target);
+			ApplyRolesFile(file, target, clientTools);
 		}
 	}
 

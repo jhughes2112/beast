@@ -90,6 +90,8 @@ public static class ModelCatalogTests
 		TestEffortDefaultAndRefusal(ctx);
 		TestSelectiveMarkerStrip(ctx);
 		TestStagedNameTraversal(ctx);
+		TestCatalogStore(ctx);
+		TestModelDirectory(ctx);
 	}
 
 	// A staged name is a bare file name; /attach is user-reachable, so a rooted or ".."-bearing
@@ -717,6 +719,71 @@ public static class ModelCatalogTests
 		ctx.AssertEqual(5, third["input"]!.AsArray().Count, "ChatGpt: rebuilding the same request does not duplicate anything");
 	}
 
+	// The model directory: every catalog model on or off, priced by how it is paid for, the ones on first, found by id or by
+	// endpoint/id when two endpoints share an id.
+	private static void TestModelDirectory(TestContext ctx)
+	{
+		LlmRegistry   registry = new LlmRegistry();
+		BeastSettings settings = new BeastSettings();
+		registry.RecordCatalog("http://peachy.local:8000/v1", new List<DiscoveredModel>
+		{
+			new DiscoveredModel { Id = "qwen", Name = "Qwen", ContextWindow = 131072, Summary = "fast local coder" },
+			new DiscoveredModel { Id = "shared", Name = "Shared", CostInput = 0m, CostOutput = 0m }
+		});
+		registry.RecordCatalog("https://openrouter.ai/api/v1", new List<DiscoveredModel>
+		{
+			new DiscoveredModel { Id = "big", Name = "Big", CostInput = 3m, CostOutput = 15m, Modalities = new List<string> { "text", "image" } },
+			new DiscoveredModel { Id = "shared", Name = "Shared", CostInput = 1m, CostOutput = 2m }
+		});
+		registry.RecordCatalog("antigravity://subscription", new List<DiscoveredModel> { new DiscoveredModel { Id = "gem", Name = "Gem" } });
+		settings.Auto.Add(new AutoProviderConfig { BaseUrl = "http://peachy.local:8000/v1", Models = new List<AutoModelConfig> { new AutoModelConfig { Id = "qwen", Enabled = true } } });
+		settings.Auto.Add(new AutoProviderConfig { BaseUrl = "https://openrouter.ai/api/v1" });
+		settings.Auto.Add(new AutoProviderConfig { BaseUrl = "antigravity://subscription" });
+
+		List<ModelEntry> entries = ModelDirectory.Entries(settings, registry);
+		string           list    = ModelDirectory.List(entries, "");
+		string[]         lines   = list.Split('\n');
+		ctx.AssertEqual(6, lines.Length, "ModelDirectory: a header and one line per catalog model");
+		ctx.Assert(lines[1].StartsWith("qwen | Qwen | peachy.local:8000 | on | local, free | 131K context | text -> text | fast local coder", StringComparison.Ordinal), $"ModelDirectory: the model that is on comes first, local and free ({lines[1]})");
+		ctx.Assert(list.Contains("big | Big | openrouter.ai | off | $3.00 in, $15.00 out per million tokens | context unknown | text, image -> text", StringComparison.Ordinal), "ModelDirectory: a paid model shows its prices and inputs");
+		ctx.Assert(list.Contains("gem | Gem | antigravity | off | subscription plan", StringComparison.Ordinal), "ModelDirectory: a plan model says it uses the plan");
+		ctx.Assert(ModelDirectory.List(entries, "IMAGE").Contains("big |", StringComparison.Ordinal) == false, "ModelDirectory: the filter reads ids, names, endpoints and summaries, not inputs");
+		ctx.Assert(ModelDirectory.List(entries, "coder").StartsWith("1 models", StringComparison.Ordinal), "ModelDirectory: the filter finds a summary word");
+
+		(ModelEntry? shared, string ambiguous) = ModelDirectory.Find(entries, "shared");
+		ctx.Assert(shared == null && ambiguous.Contains("openrouter.ai/shared", StringComparison.Ordinal), "ModelDirectory: an id two endpoints share asks for endpoint/id");
+		(ModelEntry? named, string _) = ModelDirectory.Find(entries, "openrouter.ai/shared");
+		ctx.Assert(named != null && named.CostIn == 1m, "ModelDirectory: endpoint/id picks one");
+		ctx.Assert(ModelDirectory.Details(named!, new List<string> { "Developer" }).Contains("roles that list it: Developer", StringComparison.Ordinal), "ModelDirectory: details name the roles");
+	}
+
+	// Saved catalogs come back as written, a save keeps the endpoints it does not name, and a broken file reads as empty.
+	private static void TestCatalogStore(TestContext ctx)
+	{
+		string folder = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"beast-catalogs-{Guid.NewGuid():N}");
+		string path   = System.IO.Path.Combine(folder, "catalogs.json");
+		try
+		{
+			DiscoveredModel a = new DiscoveredModel { Id = "a", Name = "Model A", Summary = "fast cheap coder", ContextWindow = 131072, CostInput = 0m, CostOutput = 0m };
+			DiscoveredModel b = new DiscoveredModel { Id = "b", Name = "Model B" };
+			CatalogStore.Save(path, new Dictionary<string, List<DiscoveredModel>> { ["http://one/v1"] = new List<DiscoveredModel> { a } });
+			CatalogStore.Save(path, new Dictionary<string, List<DiscoveredModel>> { ["http://two/v1"] = new List<DiscoveredModel> { b } });
+			Dictionary<string, List<DiscoveredModel>> read = CatalogStore.Load(path);
+			ctx.AssertEqual(2, read.Count, "CatalogStore: a save keeps the other endpoints");
+			ctx.Assert(read.TryGetValue("HTTP://ONE/v1", out List<DiscoveredModel>? one) && one.Count == 1 && one[0].Summary == "fast cheap coder" && one[0].ContextWindow == 131072,
+				"CatalogStore: a saved model reads back whole, its endpoint found in any case");
+			System.IO.File.WriteAllText(path, "{ not json");
+			ctx.AssertEqual(0, CatalogStore.Load(path).Count, "CatalogStore: a broken file reads as no saved catalogs");
+		}
+		finally
+		{
+			if (System.IO.Directory.Exists(folder))
+			{
+				System.IO.Directory.Delete(folder, true);
+			}
+		}
+	}
+
 	private static void TestParseEntryShapes(TestContext ctx)
 	{
 		// OpenRouter: rich metadata, per-token string pricing, declared modalities.
@@ -733,6 +800,11 @@ public static class ModelCatalogTests
 		ctx.AssertEqual(15m, rich.CostOutput, "ParseEntry: OpenRouter completion pricing normalized to per-Mtok");
 		ctx.AssertNotNull(rich.Modalities, "ParseEntry: OpenRouter modalities declared");
 		ctx.Assert(rich.Modalities!.Contains("image"), "ParseEntry: OpenRouter image modality");
+		ctx.AssertEqual("", rich.Summary, "ParseEntry: no summary reads as empty");
+
+		JsonNode described = JsonNode.Parse("""{"id":"m0","summary":"  fast cheap coder "}""")!;
+		DiscoveredModel summed = (DiscoveredModel)Reflect.Static(typeof(ModelCatalog), "ParseEntry", new[] { typeof(JsonNode), typeof(bool) }, new object[] { described, false })!;
+		ctx.AssertEqual("fast cheap coder", summed.Summary, "ParseEntry: a catalog summary reads, trimmed");
 
 		// Release date from OpenAI-style epoch seconds.
 		JsonNode dated = JsonNode.Parse("""{"id":"m1","created":1750000000}""")!;

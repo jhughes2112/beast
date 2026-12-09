@@ -23,8 +23,16 @@ public interface ISessionOrchestrator
 	(bool ok, string text) ContinueDelegate(Session parent, string message);
 
 	// Starts a task under parent and returns at once: a child of the task role with a task slot of its own, which any number
-	// can have open. ok false with the reason when it could not start; otherwise text is the task's name.
-	(bool ok, string text) StartTask(Session parent, string name, string prompt);
+	// can have open. model names the model it runs on, "" for the role's choice. ok false with the reason when it could not
+	// start; otherwise text is the task's name.
+	(bool ok, string text) StartTask(Session parent, string name, string prompt, string model);
+
+	// list_models and model_details: every model the endpoints offer, on or off, and everything known about one (ModelDirectory).
+	string ListModels  (string filter);
+	string ModelDetails(string model);
+
+	// request_model: asks the user to turn a model on, and turns it on at a yes. The text is what the tool answers.
+	Task<string> RequestModelAsync(Session session, string model, string reason, string estimate, CancellationToken ct);
 
 	// Runs one job on the Summarizer as a child session under parent. See the SpawnSummarizer delegate.
 	Task<(bool ok, string text, int responseTokens)> RunSummarizerAsync(Session parent, string name, string? displayName, string systemPrompt, string userPrompt, List<string> tools, int maxTurns, CancellationToken ct);
