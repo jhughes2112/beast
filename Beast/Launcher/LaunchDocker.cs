@@ -430,7 +430,10 @@ public class LaunchDocker : ILauncher
 			"--workdir", "/workspace",
 			"--label", $"{SessionLabel}={_session.Id}",
 			"--publish", "127.0.0.1::13131/tcp",
-			"--cap-add", "SYS_ADMIN"
+			"--cap-add", "SYS_ADMIN",
+			// A small init as the first process: it passes docker stop's SIGTERM to the agent and reaps the orphans of model
+			// commands, which the agent as the first process would leave as zombies.
+			"--init"
 		};
 		foreach (string variable in env)
 		{

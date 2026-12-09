@@ -5,6 +5,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 
@@ -37,6 +38,10 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// The in-flight /test run, if any. Single-flight: overlapping suite runs would share the
 	// registry and live sessions and interleave their output.
 	private Task? _testTask;
+
+	// Global commands that can take long (/reload, the config applies, /finish, delete-session), with the session that sent
+	// each. One worker runs them in the order they came, off the input loop, so /cancel, /pause and /quit are always read.
+	private readonly Channel<(string SessionId, string Text)> _slowCommands = Channel.CreateUnbounded<(string SessionId, string Text)>();
 
 	// Judges bash commands with the HallMonitor role's decision models, and calibrates each new one the
 	// first time it is assigned. Created in RunAsync once the models are loaded.
@@ -137,8 +142,11 @@ public class AgentOrchestrator : ISessionOrchestrator
 		_transport.SessionActivate(initial.Id);
 		Console.Error.WriteLine($"[Startup] {_allSessions.Count} sessions restored and replayed: {startup.ElapsedMilliseconds} ms");
 
+		// The slow-command worker is not awaited at exit: a command stuck in it must not hold the agent up.
 		Task rootHandlerTask = RunRootHandlerAsync(initial, ct);
+		_                    = RunSlowCommandsAsync(ct);
 		await ReadInputAsync(ct);
+		Watchdog.Log("[AgentOrchestrator] input stopped; waiting for the root handler");
 		await rootHandlerTask;
 	}
 
@@ -1371,6 +1379,62 @@ public class AgentOrchestrator : ISessionOrchestrator
 		return GlobalCommands.Contains(verb);
 	}
 
+	// The global commands that can take long: catalog fetches, endpoint probes, git on the workspace, or file deletes on the
+	// state folder. They go to the slow-command worker.
+	private static readonly HashSet<string> SlowGlobalCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+	{
+		"finish", "reload", "delete-session", "config-apply", "config-search-apply", "config-role-apply"
+	};
+
+	private static bool IsSlowGlobalCommand(string text)
+	{
+		string trimmed  = text.Substring(1).Trim();
+		int    spaceIdx = trimmed.IndexOf(' ');
+		string verb     = spaceIdx >= 0 ? trimmed.Substring(0, spaceIdx) : trimmed;
+		return SlowGlobalCommands.Contains(verb);
+	}
+
+	// Runs the slow global commands one at a time, in the order they came, until shutdown.
+	private async Task RunSlowCommandsAsync(CancellationToken ct)
+	{
+		try
+		{
+			while (await _slowCommands.Reader.WaitToReadAsync(ct))
+			{
+				while (_slowCommands.Reader.TryRead(out (string SessionId, string Text) command))
+				{
+					await RunGlobalCommandAsync(command.SessionId, command.Text, ct);
+				}
+			}
+		}
+		catch (OperationCanceledException)
+		{
+		}
+	}
+
+	// One global command. A faulting handler must never end the loop that runs it: on the input loop that leaves the whole
+	// process deaf, every later command silently ignored, which presents as a total hang.
+	private async Task RunGlobalCommandAsync(string sessionId, string text, CancellationToken ct)
+	{
+		// Only the command's name goes to the log: a config apply carries API keys.
+		int    space                 = text.IndexOfAny(new char[] { ' ', '\n' });
+		string verb                  = space >= 0 ? text.Substring(0, space) : text;
+		using Watchdog.Scope watched = Watchdog.Watch($"global command {verb}");
+		try
+		{
+			await HandleGlobalCommandAsync(sessionId, text, ct);
+		}
+		catch (OperationCanceledException) when (ct.IsCancellationRequested)
+		{
+			throw;
+		}
+		catch (Exception ex)
+		{
+			Console.Error.WriteLine($"[AgentOrchestrator] Global command '{verb}' threw: {ex}");
+			_transport.Error(sessionId, $"Command failed: {ex.Message}");
+		}
+	}
+
 	private async Task ReadInputAsync(CancellationToken ct)
 	{
 		while (!ct.IsCancellationRequested)
@@ -1418,21 +1482,13 @@ public class AgentOrchestrator : ISessionOrchestrator
 						}
 					}
 				}
-				// A faulting command handler must NEVER kill this loop: it is the agent's only
-				// ear, and an unhandled throw here leaves the whole process deaf — every later
-				// command silently ignored, which presents as a total hang.
-				try
+				if (IsSlowGlobalCommand(content))
 				{
-					await HandleGlobalCommandAsync(targetId, content, ct);
+					_slowCommands.Writer.TryWrite((targetId, content));
 				}
-				catch (OperationCanceledException) when (ct.IsCancellationRequested)
+				else
 				{
-					throw;
-				}
-				catch (Exception ex)
-				{
-					Console.Error.WriteLine($"[AgentOrchestrator] Global command '{content}' threw: {ex}");
-					_transport.Error(targetId, $"Command failed: {ex.Message}");
+					await RunGlobalCommandAsync(targetId, content, ct);
 				}
 				continue;
 			}

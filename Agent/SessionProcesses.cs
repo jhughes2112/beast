@@ -60,8 +60,11 @@ public static class SessionProcesses
 	private static readonly Dictionary<string, Holder>    _holders = new Dictionary<string, Holder>(StringComparer.Ordinal);
 	private static readonly Dictionary<string, List<Job>> _jobs    = new Dictionary<string, List<Job>>(StringComparer.Ordinal);
 	private static readonly Dictionary<string, int>       _counts  = new Dictionary<string, int>(StringComparer.Ordinal);
-	private static readonly SemaphoreSlim                 _gate    = new SemaphoreSlim(1, 1);
-	private static          bool _unavailable;
+	// _lock guards the tables above and is held only for short, non-blocking work. _startGate lets one namespace start at a
+	// time (the first also shares the container's mounts); it is awaited, never waited on.
+	private static readonly object        _lock      = new object();
+	private static readonly SemaphoreSlim _startGate = new SemaphoreSlim(1, 1);
+	private static          bool          _unavailable;
 
 	// The most of a finished job's output its notice carries; the rest is in its log.
 	private const int kNoticeTailLines = 20;
@@ -81,26 +84,46 @@ public static class SessionProcesses
 		int init = 0;
 		if (sessionId.Length > 0 && Sandbox.ShellUserActive && OperatingSystem.IsLinux())
 		{
-			await _gate.WaitAsync(ct);
-			try
+			init = RunningInit(sessionId);
+			if (init == 0 && !_unavailable)
 			{
-				if (_holders.TryGetValue(sessionId, out Holder? holder) && !holder.Unshare.HasExited)
+				// One start at a time, waited for without blocking a thread; the lock is never held across it, so the counts,
+				// the job poll and /pause go on while a namespace starts.
+				await _startGate.WaitAsync(ct);
+				try
 				{
-					init = holder.InitPid;
-				}
-				else if (!_unavailable)
-				{
-					Holder? started = await StartAsync(ct);
-					if (started != null)
+					init = RunningInit(sessionId);
+					if (init == 0 && !_unavailable)
 					{
-						_holders[sessionId] = started;
-						init                = started.InitPid;
+						Holder? started = await StartAsync(ct);
+						if (started != null)
+						{
+							lock (_lock)
+							{
+								_holders[sessionId] = started;
+							}
+							init = started.InitPid;
+						}
 					}
 				}
+				finally
+				{
+					_startGate.Release();
+				}
 			}
-			finally
+		}
+		return init;
+	}
+
+	// The first process of the session's namespace while its holder runs, else 0.
+	private static int RunningInit(string sessionId)
+	{
+		int init = 0;
+		lock (_lock)
+		{
+			if (_holders.TryGetValue(sessionId, out Holder? holder) && !holder.Unshare.HasExited)
 			{
-				_gate.Release();
+				init = holder.InitPid;
 			}
 		}
 		return init;
@@ -110,16 +133,11 @@ public static class SessionProcesses
 	public static void Track(Session session)
 	{
 		bool start = false;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			_tracked[session.Id] = session;
 			start                = !_reporting;
 			_reporting           = true;
-		}
-		finally
-		{
-			_gate.Release();
 		}
 
 		if (start)
@@ -130,14 +148,9 @@ public static class SessionProcesses
 
 	public static void Untrack(string sessionId)
 	{
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			_tracked.Remove(sessionId);
-		}
-		finally
-		{
-			_gate.Release();
 		}
 	}
 
@@ -156,8 +169,7 @@ public static class SessionProcesses
 
 	private static void AdjustForeground(string sessionId, int by)
 	{
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			int count = (_foreground.TryGetValue(sessionId, out int running) ? running : 0) + by;
 			if (count > 0)
@@ -169,10 +181,6 @@ public static class SessionProcesses
 				_foreground.Remove(sessionId);
 			}
 		}
-		finally
-		{
-			_gate.Release();
-		}
 	}
 
 	// How many processes the session has running: its foreground commands, its background jobs, and the jobs
@@ -181,15 +189,10 @@ public static class SessionProcesses
 	{
 		int     count;
 		Holder? holder;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			count = (_foreground.TryGetValue(sessionId, out int running) ? running : 0) + (_jobs.TryGetValue(sessionId, out List<Job>? jobs) ? jobs.Count : 0);
 			_holders.TryGetValue(sessionId, out holder);
-		}
-		finally
-		{
-			_gate.Release();
 		}
 		return holder != null ? count + LeftoverNames(holder).Count : count;
 	}
@@ -197,14 +200,9 @@ public static class SessionProcesses
 	private static void Report(string sessionId)
 	{
 		Session? session;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			_tracked.TryGetValue(sessionId, out session);
-		}
-		finally
-		{
-			_gate.Release();
 		}
 
 		session?.SetProcessCount(ProcessCount(sessionId));
@@ -217,14 +215,9 @@ public static class SessionProcesses
 		{
 			await Task.Delay(kReportInterval);
 			List<string> ids = new List<string>();
-			_gate.Wait();
-			try
+			lock (_lock)
 			{
 				ids.AddRange(_tracked.Keys);
-			}
-			finally
-			{
-				_gate.Release();
 			}
 
 			foreach (string id in ids)
@@ -239,8 +232,7 @@ public static class SessionProcesses
 	public static void Inherit(Session successor, string predecessorId)
 	{
 		Session? predecessor = null;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			if (_tracked.Remove(predecessorId, out predecessor))
 			{
@@ -271,10 +263,6 @@ public static class SessionProcesses
 				_counts[successor.Id] = count;
 			}
 		}
-		finally
-		{
-			_gate.Release();
-		}
 
 		// The predecessor has nothing running any more; what it had now shows on the successor.
 		predecessor?.SetProcessCount(0);
@@ -285,15 +273,10 @@ public static class SessionProcesses
 	public static int NextJob(string sessionId)
 	{
 		int next;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			next               = (_counts.TryGetValue(sessionId, out int count) ? count : 0) + 1;
 			_counts[sessionId] = next;
-		}
-		finally
-		{
-			_gate.Release();
 		}
 		return next;
 	}
@@ -302,14 +285,9 @@ public static class SessionProcesses
 	public static bool HasRunningJobs(string sessionId)
 	{
 		bool running;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			running = _jobs.TryGetValue(sessionId, out List<Job>? jobs) && jobs.Count > 0;
-		}
-		finally
-		{
-			_gate.Release();
 		}
 		return running;
 	}
@@ -340,8 +318,7 @@ public static class SessionProcesses
 		process.Start();
 		Job  job   = new Job { Owner = owner, Number = number, Process = process, Log = log, Status = status, Limit = limitSeconds, Deadline = DateTime.UtcNow.AddSeconds(limitSeconds) };
 		bool start = false;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			if (!_jobs.TryGetValue(owner.Id, out List<Job>? jobs))
 			{
@@ -352,10 +329,6 @@ public static class SessionProcesses
 			start    = !_polling;
 			_polling = true;
 		}
-		finally
-		{
-			_gate.Release();
-		}
 
 		if (start)
 		{
@@ -364,29 +337,44 @@ public static class SessionProcesses
 		Report(owner.Id);
 	}
 
-	// Runs while any job does: one look at every running job per interval, then the notices, outside the lock.
+	// Runs while any job does: one look at every running job per interval. The look reads files and may kill a job, so it
+	// runs outside the lock; a job End took away meanwhile sends no notice.
 	private static async Task PollAsync()
 	{
 		bool more = true;
 		while (more)
 		{
 			await Task.Delay(kPollInterval);
-			List<(Session Owner, string Notice)> notices = new List<(Session Owner, string Notice)>();
-			List<Job> ended = new List<Job>();
-			_gate.Wait();
-			try
+			List<Job> running = new List<Job>();
+			lock (_lock)
 			{
 				foreach ((string _, List<Job> jobs) in _jobs)
 				{
-					for (int i = jobs.Count - 1; i >= 0; i--)
+					running.AddRange(jobs);
+				}
+			}
+
+			List<(Job Job, string Notice)> checkedJobs = new List<(Job Job, string Notice)>();
+			foreach (Job job in running)
+			{
+				string notice = Check(job);
+				if (notice.Length > 0)
+				{
+					checkedJobs.Add((job, notice));
+				}
+			}
+
+			List<(Session Owner, string Notice)> notices = new List<(Session Owner, string Notice)>();
+			List<Job> ended = new List<Job>();
+			lock (_lock)
+			{
+				foreach ((Job job, string notice) in checkedJobs)
+				{
+					// The owner is read here: a compaction successor may have taken the job over during the look.
+					if (_jobs.TryGetValue(job.Owner.Id, out List<Job>? jobs) && jobs.Remove(job))
 					{
-						string notice = Check(jobs[i]);
-						if (notice.Length > 0)
-						{
-							notices.Add((jobs[i].Owner, notice));
-							ended.Add(jobs[i]);
-							jobs.RemoveAt(i);
-						}
+						notices.Add((job.Owner, notice));
+						ended.Add(job);
 					}
 				}
 
@@ -396,10 +384,6 @@ public static class SessionProcesses
 					more = more || jobs.Count > 0;
 				}
 				_polling = more;
-			}
-			finally
-			{
-				_gate.Release();
 			}
 
 			foreach ((Session owner, string notice) in notices)
@@ -495,16 +479,11 @@ public static class SessionProcesses
 	{
 		Holder?    holder;
 		List<Job>? jobs;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			_holders.Remove(sessionId, out holder);
 			_jobs.Remove(sessionId, out jobs);
 			_counts.Remove(sessionId);
-		}
-		finally
-		{
-			_gate.Release();
 		}
 
 		// Taken off the running list above, so no notice comes for them. Outside a namespace (none could be
@@ -520,17 +499,7 @@ public static class SessionProcesses
 
 		if (holder != null)
 		{
-			try
-			{
-				// The namespace's first process dying takes every other process in it down with it.
-				Process.GetProcessById(holder.InitPid).Kill();
-				holder.Unshare.WaitForExit(2000);
-			}
-			catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception)
-			{
-				// Already gone.
-			}
-			holder.Unshare.Dispose();
+			_ = ReleaseAsync(holder);
 		}
 		Report(sessionId);
 	}
@@ -541,31 +510,36 @@ public static class SessionProcesses
 	public static void KillAll(string sessionId)
 	{
 		Holder? holder;
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			_holders.Remove(sessionId, out holder);
-		}
-		finally
-		{
-			_gate.Release();
 		}
 
 		if (holder != null)
 		{
-			try
-			{
-				// The namespace's first process dying takes every other process in it down with it.
-				Process.GetProcessById(holder.InitPid).Kill();
-				holder.Unshare.WaitForExit(2000);
-			}
-			catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception)
-			{
-				// Already gone.
-			}
-			holder.Unshare.Dispose();
+			_ = ReleaseAsync(holder);
 		}
 		Report(sessionId);
+	}
+
+	// How long a killed namespace's holder may take to exit before it is let go.
+	private static readonly TimeSpan kReleaseWait = TimeSpan.FromSeconds(2);
+
+	// Kills the namespace's first process, which takes every other process in it down with it, then waits for the holder to
+	// exit and disposes it. The wait is awaited, so /pause and /stop-task on the input loop return at once.
+	private static async Task ReleaseAsync(Holder holder)
+	{
+		try
+		{
+			using Process init = Process.GetProcessById(holder.InitPid);
+			init.Kill();
+			await holder.Unshare.WaitForExitAsync().WaitAsync(kReleaseWait);
+		}
+		catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception || ex is TimeoutException)
+		{
+			// Already gone, or slow to go: it was killed either way.
+		}
+		holder.Unshare.Dispose();
 	}
 
 	// One short line saying what the session still has running, or "" when nothing is: its background jobs
@@ -575,8 +549,7 @@ public static class SessionProcesses
 	{
 		Holder?   holder;
 		List<int> jobs = new List<int>();
-		_gate.Wait();
-		try
+		lock (_lock)
 		{
 			_holders.TryGetValue(sessionId, out holder);
 			if (_jobs.TryGetValue(sessionId, out List<Job>? running))
@@ -586,10 +559,6 @@ public static class SessionProcesses
 					jobs.Add(job.Number);
 				}
 			}
-		}
-		finally
-		{
-			_gate.Release();
 		}
 
 		List<string> parts = new List<string>();
@@ -698,6 +667,19 @@ public static class SessionProcesses
 			Console.Error.WriteLine($"[SessionProcesses] unshare could not be started ({ex.Message}); shell commands run outside a namespace.");
 			_unavailable = true;
 			unshare.Dispose();
+		}
+		catch (OperationCanceledException)
+		{
+			// Cancelled while the holder was starting: it belongs to no session, so it would sleep forever.
+			try
+			{
+				unshare.Kill(true);
+			}
+			catch (InvalidOperationException)
+			{
+			}
+			unshare.Dispose();
+			throw;
 		}
 		return holder;
 	}

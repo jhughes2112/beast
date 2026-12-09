@@ -1063,7 +1063,9 @@ state.StatsContextTokens, state.StatsCachedTokens);
 		// stays snappy — the stop request reaches the Docker daemon well within the cap, and it finishes the job
 		// independently of this process. Removing a container gets longer, since the remove request only goes
 		// out once the stop has finished, so it is not left behind.
-		Task stop = StopSandboxAsync();
+		// On the thread pool: the launcher's stop runs the docker CLI synchronously, which would otherwise finish before the
+		// cap could apply.
+		Task stop = Task.Run(StopSandboxAsync);
 		await Task.WhenAny(stop, Task.Delay(RemoveContainer ? 20000 : 2000));
 
 		// A finished session is gone: its folder under the sessions folder (record, emptied worktree folder,

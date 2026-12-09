@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -15,6 +16,15 @@ public class Program
 			e.Cancel = true;
 			cts.Cancel();
 		};
+
+		// docker stop sends SIGTERM, then SIGKILL after its timeout. The agent stops as /quit does, so sessions are saved and the
+		// container exits before the kill.
+		using PosixSignalRegistration sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+		{
+			context.Cancel = true;
+			Watchdog.LogRunning("SIGTERM, stopping");
+			cts.Cancel();
+		});
 
 		// --test: run unit tests using the console transport and exit without starting the WebSocket server.
 		if (args.Length > 0 && args[0] == "--test")
@@ -153,15 +163,17 @@ public class Program
 			Console.Error.WriteLine($"[FakeLlm] Chaos model '{FakeLlm.ModelId}' listening at {fakeLlm.BaseUrl} ({FakeLlm.ContextWindow} token window).");
 		}
 
+		Watchdog.Start();
 		LlmRegistry registry = new LlmRegistry();
 		await using TransportWebSocketServer wsServer = new TransportWebSocketServer(13131);
-		await wsServer.AcceptAsync(cts.Token);
-		ITransportServer  transport    = wsServer;
-		AgentOrchestrator orchestrator = new AgentOrchestrator(registry, roleService, settingsService, transport, cts, ephemeral);
 
 		try
 		{
+			await wsServer.AcceptAsync(cts.Token);
+			ITransportServer  transport    = wsServer;
+			AgentOrchestrator orchestrator = new AgentOrchestrator(registry, roleService, settingsService, transport, cts, ephemeral);
 			await orchestrator.RunAsync();
+			Watchdog.LogRunning("orchestrator stopped");
 		}
 		catch (OperationCanceledException)
 		{

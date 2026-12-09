@@ -75,7 +75,8 @@ public class TransportWebSocketServer : ITransportServer, IAsyncDisposable
 		}
 		Console.Error.WriteLine($"[ws-server] Listening on port {_port}");
 
-		HttpListenerContext ctx = await _listener.GetContextAsync();
+		// SIGTERM before a client connects stops the wait too.
+		HttpListenerContext ctx = await _listener.GetContextAsync().WaitAsync(cancellationToken);
 		if (!ctx.Request.IsWebSocketRequest)
 		{
 			ctx.Response.StatusCode = 400;
@@ -267,6 +268,8 @@ public class TransportWebSocketServer : ITransportServer, IAsyncDisposable
 		Send(FrameType.StreamEnd, sessionId, tag);
 	}
 
+	// One failed send loses that frame, never the loop: a loop that ended here left the agent taking input and doing the work
+	// while the client heard nothing more, which looks like a hang.
 	private async Task WriteLoop(CancellationToken token)
 	{
 		try
@@ -281,14 +284,21 @@ public class TransportWebSocketServer : ITransportServer, IAsyncDisposable
 					}
 
 					byte[] bytes = Encoding.UTF8.GetBytes(frame);
-					await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token);
+					try
+					{
+						await _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, token);
+					}
+					catch (Exception ex) when (ex is not OperationCanceledException)
+					{
+						Watchdog.Log($"[ws-server] send of a {bytes.Length} byte frame failed (socket {_ws.State}): {ex.Message}");
+					}
 				}
 			}
 		}
 		catch (OperationCanceledException) { }
 		catch (Exception ex)
 		{
-			Console.Error.WriteLine($"[ws-server] WriteLoop error: {ex}");
+			Watchdog.Log($"[ws-server] WriteLoop stopped, the client gets no more frames: {ex}");
 		}
 	}
 

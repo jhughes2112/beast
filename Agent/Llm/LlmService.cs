@@ -363,12 +363,14 @@ public class LlmService
 
 					WorkMeter.Current = meter;
 					conversation.BeginModelCall();
+					Watchdog.Scope watched = Watchdog.Watch($"model request to {modelId} for session {conversation.Id}");
 					try
 					{
 						result = await _handler.ExecuteAsync(conversation.Bundle, toolDefs, forcedToolName, maxCompletionTokens, onProgress, transport, conversation.QueryLog, linked.Token);
 					}
 					finally
 					{
+						watched.Dispose();
 						conversation.EndModelCall();
 						WorkMeter.Current = null;
 						conversation.RecordWork(meter.Ms);

@@ -1672,9 +1672,11 @@ public class SessionHandler
 	{
 		long waitMs = role != null ? registry.GetMillisecondsUntilAvailable(role) : 1000;
 
-		if (waitMs == 0)
+		// A session with no work waits for input whether or not a model is ready: a backing-off model is no news to an idle
+		// chat, and reporting it each pass filled the client's status line with "waiting 1s" while nothing waited.
+		if (waitMs == 0 || !_activeSession.NeedsAttention())
 		{
-			// Model is ready; block until the user sends input. This is the normal idle path
+			// Model is ready or not needed; block until the user sends input. This is the normal idle path
 			// and must be a real await so other continuations (transport receive, etc.) can run.
 			try
 			{ await _activeSession.WaitForInputAsync(ct); }

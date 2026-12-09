@@ -499,7 +499,9 @@ public static class ShellTools
 
 			try
 			{
-				ProcessStartInfo psi = await ShellStartAsync(command, restricted, asShellUser, readOnlyUser, sessionId, cancellationToken);
+				ProcessStartInfo psi         = await ShellStartAsync(command, restricted, asShellUser, readOnlyUser, sessionId, cancellationToken);
+				string           shown       = command.Length > 120 ? $"{command.Substring(0, 120)}…" : command;
+				using Watchdog.Scope watched = Watchdog.Watch($"shell command ({timeout} s limit) for session {sessionId}: {shown.ReplaceLineEndings(" ")}");
 				using (Process process = new Process { StartInfo = psi })
 				{
 					StringBuilder output = new StringBuilder();
