@@ -22,8 +22,16 @@ public interface ISessionOrchestrator
 	// handing it message first when there is one. ok false with the reason when there is none to continue.
 	(bool ok, string text) ContinueDelegate(Session parent, string message);
 
+	// Starts a task under parent and returns at once: a child of the task role with a task slot of its own, which any number
+	// can have open. ok false with the reason when it could not start; otherwise text is the task's name.
+	(bool ok, string text) StartTask(Session parent, string name, string prompt);
+
 	// Runs one job on the Summarizer as a child session under parent. See the SpawnSummarizer delegate.
 	Task<(bool ok, string text, int responseTokens)> RunSummarizerAsync(Session parent, string name, string? displayName, string systemPrompt, string userPrompt, List<string> tools, int maxTurns, CancellationToken ct);
+
+	// Names a root after its conversation, beside the work, the first time it does work. A no-op for subagents, for roots
+	// already named or being named, and for unattended runs.
+	void NameRoot(Session root, string work);
 
 	// Routes a message to the session identified by sessionId. Non-blocking; the message
 	// is queued in the target session and processed at the next turn boundary.

@@ -443,6 +443,7 @@ public class Session
 		JsonObject announce = new JsonObject();
 		announce["id"]      = _data.Id;
 		announce["name"]    = _data.DisplayName;
+		announce["role"]    = _data.Role;
 		_transport.SessionAnnounce(_data.Id, announce.ToJsonString());
 	}
 
@@ -743,6 +744,112 @@ public class Session
 	public static string MailNotice(string name)
 	{
 		return $"[Beast: {name} has finished and its report is waiting. Call collect_report to read it.]";
+	}
+
+	// ---- Tasks ----
+
+	// A copy of the task slots: those still working and those with a report waiting. Empty when there are none.
+	public List<Mailbox> Tasks
+	{
+		get
+		{
+			lock (_mailboxLock)
+			{
+				return _data.Tasks != null ? new List<Mailbox>(_data.Tasks) : new List<Mailbox>();
+			}
+		}
+	}
+
+	public void OpenTask(string childId, string name)
+	{
+		lock (_mailboxLock)
+		{
+			List<Mailbox> tasks = _data.Tasks ?? new List<Mailbox>();
+			tasks.Add(new Mailbox(childId, name, false, false, string.Empty, 0));
+			_data.Tasks = tasks;
+		}
+	}
+
+	// Files a task's report. The slot's name, or null when this session started no such task, or it already reported.
+	public string? FillTask(string childId, bool success, string report, int tokens)
+	{
+		string? name = null;
+		lock (_mailboxLock)
+		{
+			List<Mailbox>? tasks = _data.Tasks;
+			for (int i = 0; tasks != null && i < tasks.Count; i++)
+			{
+				if (!tasks[i].Delivered && tasks[i].ChildId == childId)
+				{
+					name     = tasks[i].Name;
+					tasks[i] = new Mailbox(childId, name, true, success, report, tokens);
+				}
+			}
+		}
+		return name;
+	}
+
+	// Takes every delivered task report out, in the order the tasks started; the tasks still working stay.
+	public List<Mailbox> TakeTasks()
+	{
+		List<Mailbox> taken = new List<Mailbox>();
+		lock (_mailboxLock)
+		{
+			List<Mailbox> kept = new List<Mailbox>();
+			foreach (Mailbox task in _data.Tasks ?? new List<Mailbox>())
+			{
+				(task.Delivered ? taken : kept).Add(task);
+			}
+
+			_data.Tasks = kept.Count > 0 ? kept : null;
+		}
+		return taken;
+	}
+
+	// The task compacted: its successor owes the report now.
+	public bool RetargetTask(string fromChildId, string toChildId)
+	{
+		bool moved = false;
+		lock (_mailboxLock)
+		{
+			List<Mailbox>? tasks = _data.Tasks;
+			for (int i = 0; tasks != null && i < tasks.Count; i++)
+			{
+				if (!tasks[i].Delivered && tasks[i].ChildId == fromChildId)
+				{
+					tasks[i] = new Mailbox(toChildId, tasks[i].Name, false, false, string.Empty, 0);
+					moved    = true;
+				}
+			}
+		}
+		return moved;
+	}
+
+	// This session compacted: its successor takes over the tasks, as it does the mailbox.
+	public List<Mailbox>? ReleaseTasks()
+	{
+		List<Mailbox>? tasks;
+		lock (_mailboxLock)
+		{
+			tasks       = _data.Tasks;
+			_data.Tasks = null;
+		}
+		return tasks;
+	}
+
+	public void AdoptTasks(List<Mailbox>? tasks)
+	{
+		lock (_mailboxLock)
+		{
+			_data.Tasks = tasks;
+		}
+	}
+
+	// The notice that wakes a session when one of its tasks has reported. Fixed text, so a restart can tell whether it was
+	// already given.
+	public static string TaskNotice(string name)
+	{
+		return $"[Beast: the task {name} has finished and its report is waiting. Call collect_tasks to read it.]";
 	}
 
 	// ---- Mutation ----

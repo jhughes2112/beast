@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -221,6 +222,31 @@ public static class ToolFactory
 				{
 					string url = Str(args, "url");
 					return await WebFetch.FetchAsync(toolCallId, url, ct);
+				});
+		}
+
+		// The description names the endpoints as they were when this process first built the tool, so it never changes mid-session.
+		if (role.Tools.Contains("call_endpoint"))
+		{
+			ToolConfig tc = toolConfigs["call_endpoint"];
+			Register(tools, "call_endpoint", $"{tc.Description} The endpoints: {EndpointCall.Described(settingsService.Settings)}.",
+				Params(
+					Req("endpoint", "string", tc.Parameters["endpoint"]),
+					Opt("method",   "string",   tc.Parameters["method"]),
+					Req("path",     "string",     tc.Parameters["path"]),
+					Opt("body",     "object",     tc.Parameters["body"]),
+					Opt("files",    "object",    tc.Parameters["files"]),
+					Opt("save_to",  "string",  tc.Parameters["save_to"])),
+				async (args, toolCallId, ct, transport, sessionId) =>
+				{
+					// A model that sends the body as JSON text gets it read as JSON.
+					JsonNode? body = args["body"];
+					if (body is JsonValue text && text.TryGetValue(out string? json) && json.TrimStart().StartsWith('{'))
+					{
+						body = JsonNode.Parse(json);
+					}
+
+					return await EndpointCall.CallAsync(toolCallId, settingsService.Settings, Str(args, "endpoint"), Str(args, "method"), Str(args, "path"), body?.DeepClone(), args["files"] as JsonObject, Str(args, "save_to"), ct);
 				});
 		}
 
@@ -458,6 +484,49 @@ public static class ToolFactory
 			});
 		}
 
+		// Tasks, which a client's --task-role turns on (see RoleService.GetRole). Only a top-level session starts them, so a
+		// task never starts tasks of its own.
+		if (role.Tools.Contains("start_task") && orchestrator != null && session != null && !session.IsSubagent)
+		{
+			ToolConfig startTc = toolConfigs["start_task"];
+			tools.Add(new Tool
+			{
+				Definition = new ToolDefinition
+				{
+					Type     = "function",
+					Function = new FunctionDefinition
+					{
+						Name        = "start_task",
+						Description = startTc.Description,
+						Parameters  = Params(Req("name", "string", startTc.Parameters["name"]), Req("prompt", "string", startTc.Parameters["prompt"]))
+					}
+				},
+				Handler = (args, toolCallId, ct, transport, sessionId, maxOutputTokens) =>
+				{
+					return Task.FromResult(StartTask(orchestrator, session, Str(args, "name"), Str(args, "prompt"), toolCallId));
+				}
+			});
+
+			ToolConfig collectTc = toolConfigs["collect_tasks"];
+			tools.Add(new Tool
+			{
+				Definition = new ToolDefinition
+				{
+					Type     = "function",
+					Function = new FunctionDefinition
+					{
+						Name        = "collect_tasks",
+						Description = collectTc.Description,
+						Parameters  = Params()
+					}
+				},
+				Handler = (args, toolCallId, ct, transport, sessionId, maxOutputTokens) =>
+				{
+					return Task.FromResult(CollectTasks(session, toolCallId));
+				}
+			});
+		}
+
 		// Left out where no commit can succeed (no repository, or no git identity); the Developer prompt
 		// tells it to commit only when the tool is present.
 		if (role.Tools.Contains("commit_and_rebase") && GitTools.CommitAvailable)
@@ -504,6 +573,19 @@ public static class ToolFactory
 		if (role.Tools.Contains("task_complete") && onTerminate != null)
 		{
 			ToolConfig tc = toolConfigs["task_complete"];
+
+			// attention is offered only where a client runs tasks (--task-role), so Beast's own tool list stays as it is.
+			bool       tasks      = roleService != null && roleService.TaskRole.Length > 0;
+			JsonObject finishArgs = tasks
+				? Params(
+					Req("results_of_review_work", "string",  tc.Parameters["results_of_review_work"]),
+					Req(               "summary", "string",                 tc.Parameters["summary"]),
+					Req(               "success", "boolean",                tc.Parameters["success"]),
+					Opt(      kAttentionArgument, "string",        tc.Parameters[kAttentionArgument]))
+				: Params(
+					Req("results_of_review_work", "string",  tc.Parameters["results_of_review_work"]),
+					Req("summary",                "string",                 tc.Parameters["summary"]),
+					Req("success",                "boolean",                tc.Parameters["success"]));
 			tools.Add(new Tool
 			{
 				Definition = new ToolDefinition
@@ -513,17 +595,16 @@ public static class ToolFactory
 					{
 						Name        = "task_complete",
 						Description = tc.Description,
-						Parameters  = Params(
-							Req("results_of_review_work", "string",  tc.Parameters["results_of_review_work"]),
-							Req("summary",                "string",                 tc.Parameters["summary"]),
-							Req("success",                "boolean",                tc.Parameters["success"]))
+						Parameters  = finishArgs
 					}
 				},
 				Handler = (args, toolCallId, ct, transport, sessionId, maxOutputTokens) =>
 				{
-					string results = Str(args, "results_of_review_work");
-					bool   success = BoolOpt(args, "success") ?? true;
-					onTerminate(success, WithSummary(Str(args, "summary"), results));
+					string results   = Str(args, "results_of_review_work");
+					bool   success   = BoolOpt(args, "success") ?? true;
+					string attention = Str(args, kAttentionArgument).Trim().ToLowerInvariant();
+					string report    = WithSummary(Str(args, "summary"), results);
+					onTerminate(success, attention == "look" || attention == "act" ? WithAttention(report, attention) : report);
 					string ack = "Task marked complete.";
 					return Task.FromResult(new ToolResult(toolCallId, ack, string.Empty, 0, ToolDispatch.EstimateTokens(ack)));
 				}
@@ -637,6 +718,59 @@ public static class ToolFactory
 		return result;
 	}
 
+	// A name left out is made from the prompt's first line, as Delegate does, rather than refused.
+	private static ToolResult StartTask(ISessionOrchestrator orchestrator, Session session, string name, string prompt, string toolCallId)
+	{
+		string title = name.Replace('\r', ' ').Replace('\n', ' ').Trim();
+		int    line  = prompt.IndexOf('\n');
+		title        = title.Length > 0 ? title : (line >= 0 ? prompt.Substring(0, line) : prompt).Trim();
+		title        = title.Length > 80 ? title.Substring(0, 80) : title;
+		ToolResult result;
+		if (string.IsNullOrWhiteSpace(prompt))
+		{
+			result = new ToolResult(toolCallId, string.Empty, "Error: start_task requires a 'prompt'.", 1, 0);
+		}
+		else
+		{
+			(bool ok, string text) = orchestrator.StartTask(session, title, prompt);
+			string started         = $"The task {text} has started and works on its own. You are told when it finishes; then call collect_tasks to read its report.";
+			result                 = ok
+				? new ToolResult(toolCallId,      started,     string.Empty, 0,           ToolDispatch.EstimateTokens(started))
+				: new ToolResult(toolCallId, string.Empty, $"Error: {text}", 1, Math.Max(1, ToolDispatch.EstimateTokens(text)));
+		}
+		return result;
+	}
+
+	// Every finished task's report, in the order the tasks started, and the names of those still working. Empties the slots read.
+	private static ToolResult CollectTasks(Session session, string toolCallId)
+	{
+		List<Mailbox> finished = session.TakeTasks();
+		List<string>  working  = new List<string>();
+		foreach (Mailbox task in session.Tasks)
+		{
+			working.Add(task.Name);
+		}
+
+		StringBuilder text   = new StringBuilder();
+		int           tokens = 0;
+		foreach (Mailbox task in finished)
+		{
+			text.Append($"## {task.Name} ({(task.Success ? "finished" : "failed")})\n{task.Report}\n\n");
+			tokens += task.Success ? task.Tokens : ToolDispatch.EstimateTokens(task.Report);
+		}
+
+		if (working.Count > 0)
+		{
+			text.Append($"Still working: {string.Join(", ", working)}.");
+		}
+
+		string     body   = text.ToString().Trim();
+		ToolResult result = finished.Count > 0
+			? new ToolResult(toolCallId, body, string.Empty, 0, Math.Max(1, tokens))
+			: new ToolResult(toolCallId, string.Empty, working.Count > 0 ? $"Error: no task has finished yet. {body} You are told when one finishes." : "Error: no task reports are waiting. Reports come from tasks started with start_task.", 1, 0);
+		return result;
+	}
+
 	// bash with run_in_background: a job needs the session it reports back to. Tools built without one (a
 	// test, a tool list made for display) have no job to give a notice to, so they say so.
 	private static async Task<ToolResult> Background(string toolCallId, string command, int? timeoutSeconds, bool readOnlyUser, Session? session, CancellationToken ct)
@@ -681,6 +815,26 @@ public static class ToolFactory
 		}
 
 		return $"{MechanicalCompaction.SummaryPrefix}{line}\n\n{report}";
+	}
+
+	// task_complete's optional attention: look (the user should see the result) or act (the user must do something). It rides in
+	// the report as the line after the summary (AttentionPrefix), which the client's task-report frame reads.
+	public const string kAttentionArgument = "attention";
+	public const string AttentionPrefix    = "Attention: ";
+
+	private static string WithAttention(string report, string attention)
+	{
+		int newline = report.IndexOf('\n');
+		return newline >= 0
+			? $"{report.Substring(0, newline)}\n{AttentionPrefix}{attention}{report.Substring(newline)}"
+			: $"{report}\n{AttentionPrefix}{attention}";
+	}
+
+	// The attention a report carries on its second line: look, act, or "none".
+	public static string ReportAttention(string report)
+	{
+		string[] lines = report.TrimStart().Split('\n', 3);
+		return lines.Length > 1 && lines[1].StartsWith(AttentionPrefix, StringComparison.Ordinal) ? lines[1].Substring(AttentionPrefix.Length).Trim() : "none";
 	}
 
 	// The turn count of a named budget size on the role, matched case-insensitively.

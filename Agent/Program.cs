@@ -37,6 +37,7 @@ public class Program
 			await MediaResizeTests.TestAsync(ctx);
 			await SandboxTests.TestAsync(ctx);
 			await ToolSandboxTests.TestAsync(ctx);
+			await EndpointCallTests.TestAsync(ctx);
 			WebToolsTests.Test(ctx);
 			CostRollupTests.Test(ctx);
 			FixJsonTests.Test(ctx);
@@ -112,6 +113,15 @@ public class Program
 		// shell user, and the workspace's ownership and permissions keep that user out of the keys,
 		// the agent's state, and the git control files.
 		Sandbox.Initialize(Environment.CurrentDirectory);
+
+		// --extra-folder <path>: one more folder the file tools may write, such as a client's bind for files it reads back.
+		string extraFolder = ArgValue(args, "--extra-folder");
+		if (extraFolder.Length > 0)
+		{
+			Sandbox.AddExtraFolder(extraFolder);
+			Console.Error.WriteLine($"[Sandbox] extra folder: {extraFolder}");
+		}
+
 		string mount = await Sandbox.MountWorkspaceAsync(cts.Token);
 		Console.Error.WriteLine($"[Sandbox] {mount}");
 		string lockdown = await Sandbox.LockDownAsync(cts.Token);
@@ -126,7 +136,9 @@ public class Program
 		Console.Error.WriteLine($"[Git] {GitTools.CommitDetail}");
 
 		SettingsService settingsService = new SettingsService();
-		RoleService     roleService     = new RoleService(Environment.CurrentDirectory, ArgValue(args, "--host-machine"));
+		// --task-role <name>: the role start_task runs, such as Beastmaster's choice; none offers no tasks.
+		RoleService roleService = new RoleService(Environment.CurrentDirectory, ArgValue(args, "--host-machine"), ClientPrompt(ArgValue(args, "--prompt-file")), ArgValue(args, "--task-role"),
+			ArgValue(args, "--roles-file"));
 
 		// The ChatGPT subscription's tokens live in settings.json beside every other key.
 		ChatGptSubscription.Initialize(settingsService);
@@ -164,6 +176,27 @@ public class Program
 		}
 
 		return 0;
+	}
+
+	// --prompt-file <path>: a client's instructions for every role with tools, such as Beastmaster's. A missing file is logged and
+	// gives no instructions, so the agent still starts.
+	private static string ClientPrompt(string path)
+	{
+		string text = string.Empty;
+		if (path.Length > 0)
+		{
+			try
+			{
+				text = File.ReadAllText(path);
+				Console.Error.WriteLine($"[Roles] client prompt: {path} ({text.Length} characters)");
+			}
+			catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+			{
+				Console.Error.WriteLine($"[Roles] client prompt {path} unreadable: {ex.Message}");
+			}
+		}
+
+		return text;
 	}
 
 	// Returns the value following a "--flag value" startup argument, or empty if the flag is absent or last.

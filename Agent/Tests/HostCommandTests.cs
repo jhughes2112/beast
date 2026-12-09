@@ -31,11 +31,37 @@ public static class HostCommandTests
 			// Roles with host_command are told what the host is; others, and runs with no host given, are not.
 			RoleService withHost = new RoleService(Environment.CurrentDirectory, "Test OS 1.0, X64");
 			RoleService noHost   = new RoleService(Environment.CurrentDirectory);
-			ctx.Assert(  withHost.GetRole("Default")!.SystemPrompt.Contains("(Test OS 1.0, X64)"), "host_command: Default is told what the host is");
+			ctx.Assert(withHost.GetRole("Default")!.SystemPrompt.Contains("(Test OS 1.0, X64)"), "host_command: Default is told what the host is");
 			ctx.Assert(withHost.GetRole("Developer")!.SystemPrompt.Contains("(Test OS 1.0, X64)"), "host_command: Developer is told what the host is");
-			ctx.Assert(           !withHost.GetRole("Reviewer")!.SystemPrompt.Contains("Test OS"), "host_command: a role without the tool is not");
-			ctx.Assert(         !noHost.GetRole("Default")!.SystemPrompt.Contains("two machines"), "host_command: no note when no host was given");
-			ctx.Assert(               !withHost.Roles["Default"].SystemPrompt.Contains("Test OS"), "host_command: the note never reaches the stored role");
+			ctx.Assert(!withHost.GetRole("Reviewer")!.SystemPrompt.Contains("Test OS"), "host_command: a role without the tool is not");
+			ctx.Assert(!noHost.GetRole("Default")!.SystemPrompt.Contains("two machines"), "host_command: no note when no host was given");
+			ctx.Assert(!withHost.Roles["Default"].SystemPrompt.Contains("Test OS"), "host_command: the note never reaches the stored role");
+
+			// --prompt-file: a client's instructions follow the prompt of every role with tools, and of no job.
+			RoleService client = new RoleService(Environment.CurrentDirectory, string.Empty, "  Name every file you made.\n", string.Empty);
+			ctx.Assert(client.GetRole("Default")!.SystemPrompt.EndsWith("\n\nName every file you made.", StringComparison.Ordinal), "Client prompt: Default ends with it");
+			ctx.Assert(client.GetRole("Reviewer")!.SystemPrompt.Contains("Name every file you made.", StringComparison.Ordinal), "Client prompt: Reviewer has it too");
+			ctx.Assert(!client.GetRole(ReasoningSummarizer.RoleName)!.SystemPrompt.Contains("Name every file", StringComparison.Ordinal), "Client prompt: the Summarizer does not");
+			ctx.Assert(!client.Roles["Default"].SystemPrompt.Contains("Name every file", StringComparison.Ordinal), "Client prompt: it never reaches the stored role");
+
+			// --roles-file: a client's roles replace the roles of the same name, and the others keep their defaults.
+			string rolesPath = Path.Combine(Path.GetTempPath(), $"client-roles-{Guid.NewGuid():N}.json");
+			File.WriteAllText(rolesPath, """
+				{"agents":[{"name":"Default","models":["*"],"tools":["bash","read_file"],"system_prompt":"Be a wizard."}],
+				 "subagents":[{"name":"Helper","models":["*"],"tools":["bash","task_complete"],"system_prompt":"Do one job."}]}
+				""");
+			try
+			{
+				RoleService clientRoles = new RoleService(Environment.CurrentDirectory, string.Empty, string.Empty, "Helper", rolesPath);
+				ctx.AssertEqual("Be a wizard.", clientRoles.Roles["Default"].SystemPrompt, "Client roles: Default is the client's");
+				ctx.Assert(clientRoles.Roles["Default"].Tools.Contains("bash"), "Client roles: with the client's tools");
+				ctx.Assert(clientRoles.Roles["Helper"].Kind == RoleKind.Subagent && clientRoles.Roles["Helper"].SystemPrompt == "Do one job.", "Client roles: a role in the subagents block is a subagent");
+				ctx.Assert(clientRoles.Roles["Reviewer"].SystemPrompt.Length > 0, "Client roles: the other roles keep their defaults");
+			}
+			finally
+			{
+				File.Delete(rolesPath);
+			}
 
 			// No role's own prompt says anything about seeded runs: that is added only while one is under way.
 			foreach (string name in new[] { "Default", "Developer", "Reviewer", FileSubagent.RoleName, "WebSearch", "MediaReader", ReasoningSummarizer.RoleName })
@@ -49,7 +75,7 @@ public static class HostCommandTests
 			}
 
 			Session seededSession = new Session(new BeastSession("s", "s", "m", "r", string.Empty, new List<CanonicalMessage>(), null, 0m, 0, 0, 0, true), "Be helpful.", transport, false);
-			string  SystemText()
+			string SystemText()
 			{
 				return seededSession.Bundle.Canonical.Messages[0] is SystemMessage message ? message.Text : string.Empty;
 			}
@@ -128,7 +154,7 @@ public static class HostCommandTests
 			ctx.Assert(stopId == slowId && timedOut.ExitCode != 0 && timedOut.StdErr.Contains("timed out"), "host_command: a timeout stops the command on the client");
 
 			// A cancelled question is taken back off the user's screen.
-			settings.Settings.HallMonitorUnsure     = "ask";
+			settings.Settings.HallMonitorUnsure = "ask";
 			using CancellationTokenSource cancelAsk = CancellationTokenSource.CreateLinkedTokenSource(ct);
 			Task<ToolResult> abandoned              = host.RunAsync("s1", "c8", "bash", "make deploy", null, cancelAsk.Token);
 			string           askId3                 = await WaitForFrameAsync(transport, "host-ask", 2, ct);

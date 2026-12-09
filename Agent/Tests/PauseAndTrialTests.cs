@@ -41,6 +41,7 @@ public static class PauseAndTrialTests
 			await TestToolListIsSteadyAsync(ctx, cts.Token);
 			await TestSummarizerCallAsync(ctx, server, cts.Token);
 			await TestMailboxAsync(ctx, server, cts.Token);
+			await TestTasksAsync(ctx, server, cts.Token);
 		}
 		finally
 		{
@@ -786,6 +787,115 @@ public static class PauseAndTrialTests
 		ctx.Assert(nothing.ExitCode != 0 && nothing.StdErr.Contains("no report is waiting", StringComparison.Ordinal), $"Mailbox: an empty mailbox says so ({nothing.StdErr})");
 		ToolResult idleContinue = await Find(held, "continue_work").Handler(new JsonObject(), "w1", ct, transport, waiting.Id, 100);
 		ctx.Assert(idleContinue.ExitCode != 0 && idleContinue.StdErr.Contains("nothing to continue", StringComparison.Ordinal), $"Mailbox: continue_work with no work out says so ({idleContinue.StdErr})");
+	}
+
+	// start_task: only with a task role, only for a top-level session; the task's terminator fills its own slot beside the
+	// mailbox, the caller is told, the client gets a task-report frame, and collect_tasks hands over every finished report.
+	private static async Task TestTasksAsync(TestContext ctx, FakeProvider server, CancellationToken ct)
+	{
+		server.Reset();
+		ModelConfig                  config   = new ModelConfig { Id = kModelId, Name = "Fake Pausable", ContextWindow = 200000, MaxOutputTokens = 4096 };
+		LlmModel                     model    = new LlmModel(kModelId, server.ChatEndpoint, "fake-key", new List<JsonObject>(), new List<JsonObject>(), config);
+		LlmRegistry                  registry = new LlmRegistry();
+		Dictionary<string, LlmModel> models   = new Dictionary<string, LlmModel>(StringComparer.OrdinalIgnoreCase);
+		models[kModelId]                      = model;
+		registry.RestoreModels(models);
+
+		RoleService plain        = new RoleService(Environment.CurrentDirectory);
+		RoleService roles        = new RoleService(Environment.CurrentDirectory, string.Empty, string.Empty, "Developer");
+		roles.Roles["Developer"] = roles.Roles["Developer"].WithModels(new List<string> { kModelId });
+		ctx.Assert(!plain.GetRole("Default")!.Tools.Contains("start_task"), "Tasks: no task role offers no tasks");
+		ctx.Assert(roles.GetRole("Default")!.Tools.Contains("start_task") && roles.GetRole("Default")!.Tools.Contains("collect_tasks"), "Tasks: a task role adds start_task and collect_tasks");
+
+		using CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+		TestCaptureTransport transport         = new TestCaptureTransport();
+		AgentOrchestrator    orchestrator      = new AgentOrchestrator(registry, roles, new SettingsService(), transport, lifetime, true);
+		SettingsService      settings          = new SettingsService();
+		Type[]               types             = new Type[] { typeof(Role), typeof(bool), typeof(SettingsService), typeof(LlmRegistry), typeof(RoleService), typeof(ISessionOrchestrator) };
+		Session              parent            = NewSession(Guid.NewGuid().ToString("N"), transport);
+		orchestrator.RegisterSession(parent);
+		Tool[] top = (Tool[])Reflect.Instance(new SessionHandler(parent), "BuildTools", types, new object[] { roles.GetRole("Default")!, false, settings, registry, roles, orchestrator })!;
+		ctx.Assert(Names(top).Contains("start_task", StringComparison.Ordinal), $"Tasks: a top-level session gets start_task ({Names(top)})");
+		BeastSession subData = new BeastSession(Guid.NewGuid().ToString("N"), "dev", kModelId, "Developer", "task_complete", new List<CanonicalMessage>(), null, 0m, 0, 0, 0, true);
+		Tool[]       sub     = (Tool[])Reflect.Instance(new SessionHandler(new Session(subData, "x", transport, true)), "BuildTools", types, new object[] { roles.GetRole("Developer")!, false, settings, registry, roles, orchestrator })!;
+		ctx.Assert(!Names(sub).Contains("start_task", StringComparison.Ordinal), "Tasks: a subagent does not start tasks");
+		Tool[] plainSub = (Tool[])Reflect.Instance(new SessionHandler(new Session(subData, "x", transport, true)), "BuildTools", types, new object[] { plain.GetRole("Developer")!, false, settings, registry, plain, orchestrator })!;
+		ctx.Assert(Find(sub, "task_complete").Definition.Function.Parameters!.ToJsonString().Contains("attention", StringComparison.Ordinal)
+			&& !Find(plainSub, "task_complete").Definition.Function.Parameters!.ToJsonString().Contains("attention", StringComparison.Ordinal), "Tasks: task_complete takes attention only where tasks run");
+
+		ToolResult early = await Find(top, "collect_tasks").Handler(new JsonObject(), "c0", ct, transport, parent.Id, 100);
+		ctx.Assert(early.ExitCode != 0 && early.StdErr.Contains("no task reports are waiting", StringComparison.Ordinal), $"Tasks: nothing to collect says so ({early.StdErr})");
+
+		// A mailbox already open does not block a task.
+		parent.OpenMailbox("other_1", "Developer other");
+		server.Enqueue(FakeReply.Say("counted"));
+		server.Enqueue(FakeReply.Call("t1", "task_complete", "{\"results_of_review_work\":\"thumb.png written\",\"summary\":\"Made the thumbnail.\",\"success\":true,\"attention\":\"look\"}"));
+		ToolResult started = await Find(top, "start_task").Handler(new JsonObject { ["name"] = "Making a thumbnail", ["prompt"] = "Make thumb.png." }, "s1", ct, transport, parent.Id, 100);
+		ctx.Assert(started.ExitCode == 0 && started.StdOut.Contains("Making a thumbnail", StringComparison.Ordinal), $"Tasks: start_task returns at once with the task's name ({started.StdOut}{started.StdErr})");
+		ctx.Assert(parent.Tasks.Count == 1 && !parent.Tasks[0].Delivered, "Tasks: the task has its own slot beside the mailbox");
+
+		string notice = Session.TaskNotice("Making a thumbnail");
+		ctx.Assert(await WaitForAsync(() => parent.HasUserText(notice), ct), "Tasks: the caller is told when the task finishes");
+		ctx.Assert(parent.MailboxWaiting, "Tasks: and the mailbox is left alone");
+		bool reported = false;
+		foreach ((FrameType type, string text) in transport.Snapshot())
+		{
+			reported = reported || (type == FrameType.Config && text.Contains("\"task-report\"", StringComparison.Ordinal) && text.Contains("\"headline\":\"Made the thumbnail.\"", StringComparison.Ordinal) && text.Contains("\"attention\":\"look\"", StringComparison.Ordinal));
+		}
+		ctx.Assert(reported, "Tasks: the client gets a task-report frame with the summary line as headline");
+
+		parent.OpenTask("busy_1", "Still going");
+		ToolResult collected = await Find(top, "collect_tasks").Handler(new JsonObject(), "c1", ct, transport, parent.Id, 100);
+		ctx.Assert(collected.ExitCode == 0 && collected.StdOut.Contains("thumb.png written", StringComparison.Ordinal) && collected.StdOut.Contains("Still working: Still going.", StringComparison.Ordinal),
+			$"Tasks: collect_tasks hands over the finished report and names those still working ({collected.StdOut})");
+		ctx.Assert(parent.Tasks.Count == 1 && parent.Tasks[0].ChildId == "busy_1", "Tasks: and empties only the slots it read");
+
+		// Compaction moves a task's slot to its successor; the slots are kept in the session's file.
+		ctx.Assert(parent.RetargetTask("busy_1", "busy_2") && parent.Tasks[0].ChildId == "busy_2", "Tasks: a compacted task's successor owes the report");
+		BeastSession saved = new BeastSession("t_1", "t", kModelId, "r", string.Empty, new List<CanonicalMessage>(), null, 0m, 0, 0, 0, true);
+		saved.Tasks        = new List<Mailbox> { new Mailbox("t_1_1", "A", false, false, string.Empty, 0) };
+		BeastSession? back = System.Text.Json.JsonSerializer.Deserialize(System.Text.Json.JsonSerializer.Serialize(saved, BeastJson.Persist.BeastSession), BeastJson.Persist.BeastSession);
+		ctx.Assert(back?.Tasks != null && back.Tasks.Count == 1 && back.Tasks[0].ChildId == "t_1_1", "Tasks: kept in the session's file");
+
+		// /stop-task ends a task for good: it owes nothing more, and its parent gets a failed report.
+		Session stopping = new Session(new BeastSession($"{parent.Id}_9", "Long job", kModelId, "Developer", "task_complete", new List<CanonicalMessage>(), null, 0m, 0, 0, 0, true), "You are a test driver.", transport, true);
+		orchestrator.RegisterSession(stopping);
+		parent.OpenTask(stopping.Id, "Long job");
+		Reflect.Instance(orchestrator, "StopTask", new Type[] { typeof(string) }, new object[] { stopping.Id });
+		bool stoppedReport = false;
+		foreach (Mailbox task in parent.Tasks)
+		{
+			stoppedReport = stoppedReport || (task.ChildId == stopping.Id && task.Delivered && !task.Success && task.Report.Contains("The user stopped", StringComparison.Ordinal));
+		}
+		ctx.Assert(stoppedReport && !stopping.OwesReply, "Tasks: /stop-task files a failed report and ends the task's obligation");
+		Reflect.Instance(orchestrator, "StopTask", new Type[] { typeof(string) }, new object[] { stopping.Id });
+		ctx.Assert(parent.HasUserText(Session.TaskNotice("Long job")), "Tasks: the parent is told the stopped task finished");
+
+		// A client task runs under the newest root, which is not told; only the client gets its report.
+		Session root = NewSession(SessionService.AllocateRootId(), transport);
+		orchestrator.RegisterSession(root);
+		(bool bad, string _) = orchestrator.StartClientTask("Updating menus", "");
+		ctx.Assert(!bad, "Tasks: a client task with no request is refused");
+		server.Enqueue(FakeReply.Say("counted"));
+		server.Enqueue(FakeReply.Call("m1", "task_complete", "{\"results_of_review_work\":\"menus written\",\"summary\":\"Added two operations.\",\"success\":true}"));
+		(bool clientOk, string clientName) = orchestrator.StartClientTask("Updating menus", "Refresh the operations files.");
+		ctx.Assert(clientOk && clientName == "Updating menus", $"Tasks: a client task starts under the newest root ({clientName})");
+		bool clientReported = await WaitForAsync(() =>
+		{
+			bool seen = false;
+			foreach ((FrameType type, string text) in transport.Snapshot())
+			{
+				seen = seen || (type == FrameType.Config && text.Contains("\"headline\":\"Added two operations.\"", StringComparison.Ordinal));
+			}
+			return seen;
+		}, ct);
+		ctx.Assert(clientReported, "Tasks: the client gets the client task's report");
+		ctx.Assert(root.Tasks.Count == 0 && !root.HasUserText(Session.TaskNotice("Updating menus")), "Tasks: and the root's conversation is not told");
+
+		// A restart fails a task that did not come back.
+		Reflect.Instance(orchestrator, "ResumeMailboxes", new Type[0], new object[0]);
+		ctx.Assert(await WaitForAsync(() => parent.HasUserText(Session.TaskNotice("Still going")), ct), "Restart: a task that is gone is reported failed");
+		lifetime.Cancel();
 	}
 
 	// assign_work returns at once; the delegate's terminator fills the caller's mailbox and the caller is told

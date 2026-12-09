@@ -247,6 +247,23 @@ public class ToolService
 			"Set the agent working on what you handed out going again when it has stopped without reporting: after a pause, an interruption or a restart, or when the user says it is stuck. Do not use this to check on progress; you are told when the report is ready.",
 			("message", "Optional. Something to tell the agent before it carries on, such as an answer it needs or a correction. It reads it as a message from you."));
 
+		tools["call_endpoint"] = Cfg(
+			"Make an HTTP request to one of the user's configured model endpoints, such as an image, speech, music or video generation API on a gateway. You cannot read the API keys; this tool adds the endpoint's base URL and key for you. Read the endpoint's own documentation pages first (with fetch_url) to learn its paths and body. JSON and text replies come back as the result; a binary reply, such as an image or a sound, is saved to a file in the workspace.",
+			("endpoint", "The endpoint's name, its host and port as listed here."),
+			("method",   "The HTTP method: POST (the default), GET, PUT or DELETE."),
+			("path",     "The path after the endpoint's base URL, such as /images/generations."),
+			("body", "The JSON request body, as an object. With files, its top-level values become form fields."),
+			("files",   "Optional. Files to upload as a multipart form: an object of form field name to a path in the workspace, such as {\"image\": \"photos/cat.png\"}."),
+			("save_to", "Optional. Where to save a binary reply, a path in the workspace, such as renders/cat-in-hat.png. Without it, the reply is saved as endpoint-reply.<ext>."));
+
+		tools["start_task"] = Cfg(
+			"Start a task: a new agent that works in this same folder on one job you describe, such as making a file, and reports back. This returns at once, and the task works on its own while you go on with the conversation. Several tasks can run at the same time. You are told when a task has finished, and collect_tasks gives you its report. The task has none of this conversation, so the prompt must stand alone.",
+			("name",   "What the task is doing, as the user sees it in the task list, such as \"Making a thumbnail of logo.png\". Short, in plain words."),
+			("prompt", "Everything the task needs to start without asking: the goal, the files to read and the files to write, and how to tell that it is done."));
+
+		tools["collect_tasks"] = Cfg(
+			"Read the reports of every task that has finished since you last called this, once you have been told one is ready. Tasks still working are listed by name.");
+
 		tools["commit_and_rebase"] = Cfg(
 			"Runs a script to check in all changes in the worktree and integrate them. The workflow is always to rebase commits on the current branch onto the parent branch (linear history, no merge commit), and fast-forward the base onto this branch. Call this after an approved review. This is the only way your work gets committed: your own git is read-only. On a conflict, the rebase stops with the conflicted files listed; resolve the conflict markers in those files, then call this again and it continues the rebase and finishes. Changes inside top-level folders whose names start with '.' (.github, .vscode, ...) are refused; only a human may make those.",
 			("message", "A brief git commit message describing the changes"));
@@ -255,7 +272,8 @@ public class ToolService
 			"Declare this task finished and return your report to the agent that delegated it to you. The normal path is review_work, then commit_and_rebase when that tool is available, then this. If you cannot complete the work, or your budget is nearly spent, call it with success=false and say exactly what state things are in.",
 			("results_of_review_work", "The entire response the delegating agent receives, so make it self-contained: what was done and where (files), the Reviewer's verdict quoted as given, integration status (committed or not), anything unfinished or any follow-on tasks it should assign, and the exact error output if something failed."),
 			("summary", kSummaryDescription),
-			("success", "True if the task was completed, reviewed, and integrated; false if it failed, was blocked, or ran out of budget."));
+			("success", "True if the task was completed, reviewed, and integrated; false if it failed, was blocked, or ran out of budget."),
+			(ToolFactory.kAttentionArgument, "Optional. \"look\" when the user should see the result before going on, such as a draft to check; \"act\" when the user must do something, such as sign in or choose. Leave it out when nothing is needed."));
 
 		tools["finish_review"] = Cfg(
 			"Finish this review round. The developer who requested it receives only what you put here, then makes all corrections and handles integration. Approve unless there is a blocking problem; put everything else in comments as non-blocking notes.",

@@ -475,6 +475,7 @@ public class SessionHandler
 				if (hasToolCalls)
 				{
 					_activeSession.CommitToolResults(result.Payload!);
+					orchestrator.NameRoot(_activeSession, WorkText(result.Payload!.ToolCalls));
 				}
 
 				// Drain any queued commands (e.g. /model) between tool rounds so they take
@@ -490,6 +491,18 @@ public class SessionHandler
 			}
 		}
 		return contextFull;
+	}
+
+	// A round's tool calls as text for the namer: each call's name and its arguments.
+	private static string WorkText(IReadOnlyList<SemanticToolCall> toolCalls)
+	{
+		List<string> calls = new List<string>();
+		foreach (SemanticToolCall call in toolCalls)
+		{
+			calls.Add($"{call.Name} {call.ArgumentsJson}");
+		}
+
+		return string.Join("\n", calls);
 	}
 
 	// The fraction of the work budget spent, 0 when the session has none.
@@ -954,8 +967,9 @@ public class SessionHandler
 				int compactions                      = Math.Max(predecessor.Data.Compactions, legacyNumber) + 1;
 				predecessor.Rename(Session.CompactedName(plainName, compactions));
 
-				// The work it handed out reports to the successor; taken off before the save below.
-				Mailbox? mailbox = predecessor.ReleaseMailbox();
+				// The work and the tasks it handed out report to the successor; taken off before the save below.
+				Mailbox?       mailbox = predecessor.ReleaseMailbox();
+				List<Mailbox>? tasks   = predecessor.ReleaseTasks();
 
 				predecessor.SetDispatchScope(null);
 				predecessor.SendIdle();
@@ -996,6 +1010,7 @@ public class SessionHandler
 				Session successor           = new Session(successorData, role.SystemPrompt, transport, predecessor.IsSubagent);
 
 				successor.AdoptMailbox(mailbox);
+				successor.AdoptTasks(tasks);
 
 				// The successor carries on the same work, so it takes over whatever the predecessor has running,
 				// and the notices of its background jobs.

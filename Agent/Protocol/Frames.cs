@@ -21,7 +21,7 @@ public enum FrameType : byte
 	Stats           = 15, // JSON stats payload: model, promptTokens, completionTokens, totalCost
 	Idle            = 16, // agent is waiting for user input (not processing anything)
 	Busy            = 17, // agent is actively processing
-	SessionAnnounce = 18, // agent announces a session; content is JSON {id, name}
+	SessionAnnounce = 18, // agent announces a session; content is JSON {id, name, role}
 	SessionActivate = 19, // agent asks the client to show this session; the client keeps every session it already knows
 	SessionStatus   = 20, // agent reports a session's termination status; content is a SessionStatus enum name
 	PendingQueue    = 21, // agent sends the current pending-input queue snapshot; content is newline-delimited lines

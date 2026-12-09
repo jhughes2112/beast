@@ -150,6 +150,12 @@ public class Role
 		return new Role(Name, Description, Kind, models, Tools, SystemPrompt, SummaryPrompt, EndOfTurnPrompt, MaxTurns, TurnBudgets, NoReasoning, OutputModality);
 	}
 
+	// This role with a different tool list; everything else is carried over.
+	public Role WithTools(List<string> tools)
+	{
+		return new Role(Name, Description, Kind, Models, tools, SystemPrompt, SummaryPrompt, EndOfTurnPrompt, MaxTurns, TurnBudgets, NoReasoning, OutputModality);
+	}
+
 	// This role with a different system prompt; everything else is carried over.
 	public Role WithSystemPrompt(string systemPrompt)
 	{

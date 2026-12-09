@@ -904,7 +904,16 @@ public static class FakeLlmTests
 			return Task.FromResult((false, "no subagents in this test", 0));
 		}
 
+		public void NameRoot(Session root, string work)
+		{
+		}
+
 		public (bool ok, string text) StartDelegate(Session parent, string roleName, string name, string prompt, int maxWorkTurns)
+		{
+			return (false, "no subagents in this test");
+		}
+
+		public (bool ok, string text) StartTask(Session parent, string name, string prompt)
 		{
 			return (false, "no subagents in this test");
 		}
@@ -943,7 +952,16 @@ public static class FakeLlmTests
 			return Task.FromResult((false, "no subagents in this test", 0));
 		}
 
+		public void NameRoot(Session root, string work)
+		{
+		}
+
 		public (bool ok, string text) StartDelegate(Session parent, string roleName, string name, string prompt, int maxWorkTurns)
+		{
+			return (false, "no subagents in this test");
+		}
+
+		public (bool ok, string text) StartTask(Session parent, string name, string prompt)
 		{
 			return (false, "no subagents in this test");
 		}

@@ -48,6 +48,9 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// Set by the client's /unattended (beast -p): nobody watches the session list, so roots are not named.
 	private volatile bool _unattended;
 
+	// Roots whose naming has started, so a root is named once however many tool rounds run before the name lands.
+	private readonly HashSet<string> _naming = new HashSet<string>(StringComparer.Ordinal);
+
 	// Completed by the client's /client-ready, which follows the setup it sends on connecting (/host-shells,
 	// /force-model, /unattended). No handler starts before it: a session restored with work still out would
 	// otherwise run its first turn without that setup, on a model --model ruled out.
@@ -415,7 +418,6 @@ public class AgentOrchestrator : ISessionOrchestrator
 		}
 		else
 		{
-			bool naming                    = parent.AwaitsName && !_unattended;
 			(Session? child, string error) = CreateChild(parent, role, $"{role.Name} {name}", prompt, maxWorkTurns, false);
 			if (child == null)
 			{
@@ -431,11 +433,77 @@ public class AgentOrchestrator : ISessionOrchestrator
 				}
 
 				RunDelegate(child);
-				if (naming)
+				NameRoot(parent, prompt);
+
+				started = (true, child.DisplayName);
+			}
+		}
+		return started;
+	}
+
+	// Starts a task under parent: a child of the client's task role in the same folder, which reports into a task slot of its
+	// own. Any number can be out at once, beside the mailbox. ok false with the reason when it could not start; otherwise text
+	// is the task's name.
+	public (bool ok, string text) StartTask(Session parent, string name, string prompt)
+	{
+		(bool ok, string text) started;
+		Role? role = _roleService.TaskRole.Length > 0 ? _roleService.GetRole(_roleService.TaskRole) : null;
+		if (role == null)
+		{
+			started = (false, $"No task role '{_roleService.TaskRole}' is configured, so tasks cannot start.");
+		}
+		else
+		{
+			(Session? child, string error) = CreateChild(parent, role, name, prompt, 0, false);
+			if (child == null)
+			{
+				started = (false, error);
+			}
+			else
+			{
+				// Opened before the child runs, so its report always finds the slot waiting.
+				parent.OpenTask(child.Id, child.DisplayName);
+				if (!parent.Ephemeral)
 				{
-					_ = NameRootAsync(parent, prompt);
+					SessionService.Save(parent.Data);
 				}
 
+				RunDelegate(child);
+				started = (true, child.DisplayName);
+			}
+		}
+		return started;
+	}
+
+	// A task the client starts, not a chat: a child of the task role under the newest root, which no chat waits on. Its end
+	// reaches only the client, as a task-report frame; the root's conversation is not told. Not resumed after a restart.
+	public (bool ok, string text) StartClientTask(string name, string prompt)
+	{
+		(bool ok, string text) started;
+		Session? root = CurrentRoot(LiveSessions());
+		Role?    role = _roleService.TaskRole.Length > 0 ? _roleService.GetRole(_roleService.TaskRole) : null;
+		if (role == null || root == null || name.Length == 0 || prompt.Length == 0)
+		{
+			started = (false, role == null ? $"No task role '{_roleService.TaskRole}' is configured, so tasks cannot start."
+				: root == null ? "There is no conversation to start the task under."
+				: "A client task needs a name and a request: /client-task <name>, then the request on the next lines.");
+		}
+		else
+		{
+			(Session? child, string error) = CreateChild(root, role, name, prompt, 0, false);
+			if (child == null)
+			{
+				started = (false, error);
+			}
+			else
+			{
+				string childId = child.Id;
+				lock (_sessionLock)
+				{
+					_completions[childId] = (success, report, tokens) => SendTaskReport(root, childId, success, report);
+				}
+
+				RunDelegate(child);
 				started = (true, child.DisplayName);
 			}
 		}
@@ -531,7 +599,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		return session;
 	}
 
-	// Files a delegate's report with the session waiting on it and wakes that session to collect it.
+	// Files a delegate's or a task's report with the session waiting on it and wakes that session to collect it.
 	private void DeliverMail(string childId, bool ok, string text, int tokens)
 	{
 		Session? holder = null;
@@ -540,7 +608,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 			foreach (Session s in _allSessions.Values)
 			{
 				Mailbox? mailbox = s.Mailbox;
-				if (mailbox != null && !mailbox.Delivered && mailbox.ChildId == childId)
+				if ((mailbox != null && !mailbox.Delivered && mailbox.ChildId == childId) || WaitsOnTask(s, childId))
 				{
 					holder = s;
 					break;
@@ -561,49 +629,156 @@ public class AgentOrchestrator : ISessionOrchestrator
 
 	private void FillAndNotify(Session holder, string childId, bool ok, string text, int tokens)
 	{
-		if (holder.FillMailbox(childId, ok, text, tokens))
+		string? task = WaitsOnTask(holder, childId) ? holder.FillTask(childId, ok, text, tokens) : null;
+		if (task != null || holder.FillMailbox(childId, ok, text, tokens))
 		{
-			string name = holder.Mailbox?.Name ?? childId;
+			string name = task ?? holder.Mailbox?.Name ?? childId;
 			holder.QueryLog.Note($"[mailbox] report from {name} delivered");
-			holder.AddUserMessage(Session.MailNotice(name));
+			holder.AddUserMessage(task != null ? Session.TaskNotice(name) : Session.MailNotice(name));
 			if (!holder.Ephemeral && !holder.Deleted)
 			{
 				SessionService.Save(holder.Data);
+			}
+
+			if (task != null)
+			{
+				SendTaskReport(holder, childId, ok, text);
 			}
 
 			EnsureHandler(holder);
 		}
 	}
 
-	// A report that finished while nobody held its mailbox goes to the session that just took it on.
-	private void ClaimUndelivered(Session session)
+	// The client's "<taskId>|/stop-task": ends a task for good. The task and every session under it stop, their processes are
+	// killed, and the task's parent gets a failed report saying the user stopped it. A session that is not an open task is
+	// told so and left alone.
+	private void StopTask(string taskId)
 	{
-		Mailbox? mailbox = session.Mailbox;
-		bool     found   = false;
-		(bool Ok, string Text, int Tokens) report = (false, string.Empty, 0);
-		if (mailbox != null && !mailbox.Delivered)
+		Session?      task    = Registered(taskId);
+		List<Session> tree    = new List<Session>();
+		bool          waiting = false;
+		lock (_sessionLock)
 		{
-			lock (_sessionLock)
+			foreach (Session s in _allSessions.Values)
 			{
-				found = _undelivered.TryGetValue(mailbox.ChildId, out report);
-				_undelivered.Remove(mailbox.ChildId);
+				waiting = waiting || WaitsOnTask(s, taskId);
+				if (s.Id == taskId || s.Id.StartsWith($"{taskId}_", StringComparison.Ordinal))
+				{
+					tree.Add(s);
+				}
 			}
 		}
 
-		if (found)
+		if (task != null && waiting)
 		{
-			FillAndNotify(session, mailbox!.ChildId, report.Ok, report.Text, report.Tokens);
+			foreach (Session s in tree)
+			{
+				s.Interrupt();
+				SessionProcesses.KillAll(s.Id);
+			}
+
+			task.ClearReplyObligation();
+			task.SetTerminationStatus(SessionStatus.Failure);
+			if (!task.Ephemeral)
+			{
+				SessionService.Save(task.Data);
+			}
+
+			DeliverMail(taskId, false, $"The user stopped the task {task.DisplayName} before it finished.", 0);
+		}
+		else
+		{
+			_transport.Error(taskId, "This is not a task that is still working, so there is nothing to stop.");
 		}
 	}
 
-	// Names a root from its conversation the first time it hands out work; until then it is just its role.
-	// Runs beside the work, and a failure leaves the role name in place.
+	private static bool WaitsOnTask(Session holder, string childId)
+	{
+		bool waits = false;
+		foreach (Mailbox task in holder.Tasks)
+		{
+			waits = waits || (!task.Delivered && task.ChildId == childId);
+		}
+		return waits;
+	}
+
+	// Tells the client a task finished, with the one line it shows for it: the report's summary line, else its first line.
+	private void SendTaskReport(Session holder, string childId, bool ok, string text)
+	{
+		string line      = text.TrimStart();
+		line             = line.StartsWith(MechanicalCompaction.SummaryPrefix, StringComparison.Ordinal) ? line.Substring(MechanicalCompaction.SummaryPrefix.Length) : line;
+		int newline      = line.IndexOf('\n');
+		line             = (newline >= 0 ? line.Substring(0, newline) : line).Trim();
+		JsonObject frame = new JsonObject
+		{
+			["kind"]      = "task-report",
+			["sessionId"] = childId,
+			["parentId"]  = holder.Id,
+			["success"]   = ok,
+			["attention"] = ToolFactory.ReportAttention(text),
+			["headline"]  = line.Length > MechanicalCompaction.kMaxSummaryChars ? line.Substring(0, MechanicalCompaction.kMaxSummaryChars) : line
+		};
+		_transport.Config(holder.Id, frame.ToJsonString());
+	}
+
+	// A report that finished while nobody held its mailbox or task slot goes to the session that just took it on.
+	private void ClaimUndelivered(Session session)
+	{
+		List<string> waiting = new List<string>();
+		Mailbox?     mailbox = session.Mailbox;
+		if (mailbox != null && !mailbox.Delivered)
+		{
+			waiting.Add(mailbox.ChildId);
+		}
+
+		foreach (Mailbox task in session.Tasks)
+		{
+			if (!task.Delivered)
+			{
+				waiting.Add(task.ChildId);
+			}
+		}
+
+		foreach (string childId in waiting)
+		{
+			bool found;
+			(bool Ok, string Text, int Tokens) report;
+			lock (_sessionLock)
+			{
+				found = _undelivered.TryGetValue(childId, out report);
+				_undelivered.Remove(childId);
+			}
+
+			if (found)
+			{
+				FillAndNotify(session, childId, report.Ok, report.Text, report.Tokens);
+			}
+		}
+	}
+
+	// Names a root from its conversation at its first piece of work (its first tool calls, or the first work it hands
+	// out); until then it is just its role. Runs beside the work, once per root, and not for unattended runs.
+	public void NameRoot(Session root, string work)
+	{
+		bool start = false;
+		lock (_naming)
+		{
+			start = !root.IsSubagent && root.AwaitsName && !_unattended && _naming.Add(root.Id);
+		}
+
+		if (start)
+		{
+			_ = NameRootAsync(root, work);
+		}
+	}
+
+	// A failure leaves the role name in place.
 	private async Task NameRootAsync(Session root, string task)
 	{
 		try
 		{
 			string system                 = "You name conversations. Reply with only a short snake_case name of two to four words for what this conversation is working toward, such as gpu_kernel_latency. No other text.";
-			string user                   = $"The conversation's first message:\n{Clip(root.FirstUserText(), 2000)}\n\nThe first piece of work it handed out:\n{Clip(task, 2000)}";
+			string user                   = $"The conversation's first message:\n{Clip(root.FirstUserText(), 2000)}\n\nIts first piece of work:\n{Clip(task, 2000)}";
 			(bool ok, string text, int _) = await RunSummarizerAsync(root, "Namer", "Summarizer naming", system, user, new List<string>(), 1, _cancellationTokenSource.Token);
 			string name                   = SnakeName(text);
 			if (ok && name.Length > 0 && root.AwaitsName)
@@ -825,7 +1000,8 @@ public class AgentOrchestrator : ISessionOrchestrator
 
 			foreach (Session s in _allSessions.Values)
 			{
-				if (s.RetargetMailbox(fromSessionId, toSessionId))
+				bool mailbox = s.RetargetMailbox(fromSessionId, toSessionId);
+				if (s.RetargetTask(fromSessionId, toSessionId) || mailbox)
 				{
 					holders.Add(s);
 				}
@@ -1032,6 +1208,14 @@ public class AgentOrchestrator : ISessionOrchestrator
 			{
 				delegated.Add(mailbox.ChildId);
 			}
+
+			foreach (Mailbox task in info.Session.Tasks ?? new List<Mailbox>())
+			{
+				if (!task.Delivered)
+				{
+					delegated.Add(task.ChildId);
+				}
+			}
 		}
 
 		foreach (SessionService.SessionFileInfo info in ordered)
@@ -1086,7 +1270,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		ResumeMailboxes();
 	}
 
-	// After a restart, the work saved mailboxes are waiting on carries on, and a report that came in but was
+	// After a restart, the work saved mailboxes and task slots are waiting on carries on, and a report that came in but was
 	// never announced is announced. A delegate that did not come back is reported as such.
 	private void ResumeMailboxes()
 	{
@@ -1095,33 +1279,42 @@ public class AgentOrchestrator : ISessionOrchestrator
 		{
 			foreach (Session s in _allSessions.Values)
 			{
-				if (s.Mailbox != null)
-				{
-					holders.Add(s);
-				}
+				holders.Add(s);
 			}
 		}
 
 		foreach (Session holder in holders)
 		{
-			Mailbox  mailbox = holder.Mailbox!;
-			Session? child   = Registered(mailbox.ChildId);
-			string   notice  = Session.MailNotice(mailbox.Name);
-			if (mailbox.Delivered)
+			Mailbox? mailbox = holder.Mailbox;
+			if (mailbox != null)
 			{
-				if (!holder.HasUserText(notice))
-				{
-					holder.AddUserMessage(notice);
-				}
+				ResumeSlot(holder, mailbox, Session.MailNotice(mailbox.Name));
 			}
-			else if (child == null || !child.OwesReply)
+
+			foreach (Mailbox task in holder.Tasks)
 			{
-				DeliverMail(mailbox.ChildId, false, $"{mailbox.Name} did not come back after a restart, so its work did not finish.", 0);
+				ResumeSlot(holder, task, Session.TaskNotice(task.Name));
 			}
-			else
+		}
+	}
+
+	private void ResumeSlot(Session holder, Mailbox slot, string notice)
+	{
+		Session? child = Registered(slot.ChildId);
+		if (slot.Delivered)
+		{
+			if (!holder.HasUserText(notice))
 			{
-				WakeDelegate(child, holder, string.Empty);
+				holder.AddUserMessage(notice);
 			}
+		}
+		else if (child == null || !child.OwesReply)
+		{
+			DeliverMail(slot.ChildId, false, $"{slot.Name} did not come back after a restart, so its work did not finish.", 0);
+		}
+		else
+		{
+			WakeDelegate(child, holder, string.Empty);
 		}
 	}
 
@@ -1166,7 +1359,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 	{
 		"quit", "finish", "reload", "help", "delete-session", "test", "clear", "force-model", "unattended", "client-ready",
 		"config-endpoints", "config-catalog", "config-apply", "config-test", "config-search-apply", "config-endpoint-move", "config-hallmonitor",
-		"config-roles", "config-role-apply"
+		"config-roles", "config-role-apply", "client-task"
 	};
 
 	private static bool IsGlobalCommand(string text)
@@ -1253,6 +1446,10 @@ public class AgentOrchestrator : ISessionOrchestrator
 			{
 				ResumeTree();
 			}
+			else if (pipe >= 0 && content.Equals("/stop-task", StringComparison.OrdinalIgnoreCase))
+			{
+				StopTask(line.Substring(0, pipe));
+			}
 			else if (pipe >= 0)
 			{
 				Deliver(line.Substring(0, pipe), content);
@@ -1295,7 +1492,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 		}
 	}
 
-	// Starts every agent again: everything paused is let go, the orchestrator is resumed, and every delegate a
+	// Starts every agent again: everything paused is let go, the orchestrator is resumed, and every delegate or task a
 	// mailbox is waiting on is set working, whatever had stopped it.
 	private void ResumeTree()
 	{
@@ -1309,11 +1506,20 @@ public class AgentOrchestrator : ISessionOrchestrator
 		root?.Resume();
 		foreach (Session holder in all)
 		{
-			Mailbox? mailbox = holder.Mailbox;
-			Session? child   = mailbox != null && !mailbox.Delivered ? Registered(mailbox.ChildId) : null;
-			if (child != null && !child.Deleted)
+			List<Mailbox> slots   = holder.Tasks;
+			Mailbox?      mailbox = holder.Mailbox;
+			if (mailbox != null)
 			{
-				WakeDelegate(child, holder, string.Empty);
+				slots.Add(mailbox);
+			}
+
+			foreach (Mailbox slot in slots)
+			{
+				Session? child = !slot.Delivered ? Registered(slot.ChildId) : null;
+				if (child != null && !child.Deleted)
+				{
+					WakeDelegate(child, holder, string.Empty);
+				}
 			}
 		}
 
@@ -2208,6 +2414,21 @@ public class AgentOrchestrator : ISessionOrchestrator
 			case "client-ready":
 				_clientReady.TrySetResult();
 				break;
+			case "client-task":
+			{
+				// "/client-task <name>\n<request>": a task the client starts itself, such as Beastmaster's menu refresh.
+				string rest               = spaceIdx >= 0 ? trimmed.Substring(spaceIdx + 1) : string.Empty;
+				int    newline            = rest.IndexOf('\n');
+				string name               = (newline >= 0 ? rest.Substring(0, newline) : rest).Trim();
+				string request            = newline >= 0 ? rest.Substring(newline + 1).Trim() : string.Empty;
+				(bool ok, string problem) = StartClientTask(name, request);
+				if (!ok)
+				{
+					_transport.Error(sessionId, problem);
+				}
+
+				break;
+			}
 			case "config-endpoints":
 				HandleConfigEndpoints(sessionId);
 				break;

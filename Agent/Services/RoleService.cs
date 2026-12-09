@@ -39,6 +39,17 @@ public class RoleService
 	private readonly string _homeDirRolesPath;
 	private readonly string _hostMachine;
 
+	// A client's own instructions, from --prompt-file, added after the prompt of every role with tools; empty when none.
+	private readonly string _clientPrompt;
+
+	// The role start_task runs, from --task-role; empty when the client wants no tasks.
+	private readonly string _taskRole;
+
+	public string TaskRole { get { return _taskRole; } }
+
+	// A client's own roles file, from --roles-file, layered over everything else and only read; empty when none.
+	private readonly string _clientRolesPath;
+
 	// HOME-scope view only (defaults + home file), captured before the project layer merges in and
 	// before the registry expands '*'. Saving works from this: the merged set would absorb a
 	// repository's overrides into the home file, and the expanded set would bake in today's models.
@@ -59,10 +70,25 @@ public class RoleService
 	{
 	}
 
-	// hostMachine describes the user's computer when this agent runs in a container; empty otherwise.
-	public RoleService(string workDir, string hostMachine)
+	public RoleService(string workDir, string hostMachine) : this(workDir, hostMachine, string.Empty, string.Empty)
 	{
+	}
+
+	// hostMachine describes the user's computer when this agent runs in a container; empty otherwise. clientPrompt is a client's
+	// instructions for every role with tools, read once at startup so the prompt stays stable for the cache; empty for none.
+	// taskRole is the role start_task runs, from --task-role; empty offers no tasks.
+	public RoleService(string workDir, string hostMachine, string clientPrompt, string taskRole) : this(workDir, hostMachine, clientPrompt, taskRole, string.Empty)
+	{
+	}
+
+	// clientRolesPath is a client's roles file (--roles-file): its roles replace those of the same name, whatever the other files
+	// say. The client owns it: it is never written or migrated here, and a reload reads it again.
+	public RoleService(string workDir, string hostMachine, string clientPrompt, string taskRole, string clientRolesPath)
+	{
+		_clientRolesPath  = clientRolesPath;
 		_hostMachine      = hostMachine;
+		_clientPrompt     = clientPrompt.Trim();
+		_taskRole         = taskRole.Trim();
 		_workDirRolesPath = Path.Combine(workDir, ".beast", "roles.json");
 		_homeDirRolesPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".beast", "roles.json");
 		_sessionOrderPath = Path.Combine(AgentState.Root, "role-order.json");
@@ -194,6 +220,28 @@ public class RoleService
 		if (role != null && role.Tools.Contains("host_command") && _hostMachine.Length > 0)
 		{
 			role = role.WithSystemPrompt($"{role.SystemPrompt}\n\n{MachinesNote(_hostMachine)}");
+		}
+
+		// The client's instructions go to roles that act (have tools), not to jobs such as the Summarizer.
+		if (role != null && role.Tools.Count > 0 && _clientPrompt.Length > 0)
+		{
+			role = role.WithSystemPrompt($"{role.SystemPrompt}\n\n{_clientPrompt}");
+		}
+
+		// Every role that can write files can call the configured model endpoints, in Beast and in Beastmaster alike. A read-only
+		// helper never spends money on an endpoint.
+		if (role != null && role.Tools.Contains("write_file") && !role.Tools.Contains("call_endpoint"))
+		{
+			List<string> tools = new List<string>(role.Tools) { "call_endpoint" };
+			role               = role.WithTools(tools);
+		}
+
+		// With a task role, every role with tools can start tasks. Fixed for the process, so each session's tool list is stable;
+		// ToolFactory offers the two only to a top-level session.
+		if (role != null && role.Tools.Count > 0 && _taskRole.Length > 0 && !role.Tools.Contains("start_task"))
+		{
+			List<string> tools = new List<string>(role.Tools) { "start_task", "collect_tasks" };
+			role               = role.WithTools(tools);
 		}
 
 		return role;
@@ -342,6 +390,16 @@ public class RoleService
 			if (projectFile != null)
 			{
 				ApplyRolesFile(projectFile, fresh);
+			}
+		}
+
+		// The client's roles last: an app such as Beastmaster defines what its user talks to.
+		if (_clientRolesPath.Length > 0 && File.Exists(_clientRolesPath))
+		{
+			RolesFile? clientFile = ReadRolesFile(_clientRolesPath);
+			if (clientFile != null)
+			{
+				ApplyRolesFile(clientFile, fresh);
 			}
 		}
 

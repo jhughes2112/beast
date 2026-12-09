@@ -29,6 +29,7 @@ public static class SandboxTests
 			TestConfinement(ctx, workspace);
 			TestStateOutsideWorkspace(ctx, workspace);
 			TestSymlinkEscape(ctx, workspace);
+			TestExtraFolder(ctx, workspace);
 			await TestToolsRefuseAsync(ctx, workspace);
 			await TestAptNamesAsync(ctx);
 			if (Sandbox.ShellUserActive)
@@ -180,6 +181,26 @@ public static class SandboxTests
 		{
 			ctx.Log("    SKIP: no clockfs or fuse device, so the ownership mount is untested");
 		}
+	}
+
+	// --extra-folder opens one folder outside the workspace and the temp folder, and Initialize closes it again. A system
+	// folder stands in for it: only Confine's answer is checked, nothing is written.
+	private static void TestExtraFolder(TestContext ctx, string workspace)
+	{
+		string extra = OperatingSystem.IsWindows() ? Environment.GetFolderPath(Environment.SpecialFolder.Windows) : "/etc";
+		string file  = Path.Combine(extra, "beast-extra-test.txt");
+
+		(string? closed, string closedError) = Sandbox.Confine(file, true, false);
+		ctx.Assert(closed == null && closedError.Contains("outside the workspace", StringComparison.Ordinal), $"ExtraFolder: refused before it is added ({closedError})");
+
+		Sandbox.AddExtraFolder(extra);
+		(  string? open, string openError) = Sandbox.Confine(file, true, false);
+		(string? beside,         string _) = Sandbox.Confine(Path.Combine(Path.GetDirectoryName(extra)!, "beast-beside.txt"), false, false);
+		ctx.Assert(open != null && beside == null, $"ExtraFolder: writable once added, its parent still closed ({openError})");
+
+		Sandbox.Initialize(workspace);
+		(string? again, string _) = Sandbox.Confine(file, false, false);
+		ctx.Assert(again == null, "ExtraFolder: Initialize clears it");
 	}
 
 	// A symlink the model's shell plants inside the workspace must not carry the file tools out of it.

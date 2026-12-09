@@ -45,7 +45,8 @@ public static class Sandbox
 	public const string ReadOnlyShellUser = "beast-ro";
 	public const string ReadOnlyShellHome = "/home/beast-ro";
 
-	private static string _root = string.Empty;
+	private static string _root  = string.Empty;
+	private static string _extra = string.Empty;
 	private static bool   _shellUserActive;
 	private static bool   _readOnlyUserActive;
 	private static bool   _ownershipMounted;
@@ -178,6 +179,7 @@ public static class Sandbox
 	public static void Initialize(string workspaceRoot)
 	{
 		_root               = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
+		_extra              = string.Empty;
 		_shellUserActive    = false;
 		_readOnlyUserActive = false;
 		_ownershipMounted   = false;
@@ -189,6 +191,13 @@ public static class Sandbox
 			_gid                = gid;
 			_readOnlyUserActive = found && LookUpUser(ReadOnlyShellUser).Found;
 		}
+	}
+
+	// One more folder the file tools may read and write, from --extra-folder, after Initialize (which clears it). The
+	// lockdown, the ownership mount and the clock leave it alone: whoever binds it owns it.
+	public static void AddExtraFolder(string folder)
+	{
+		_extra = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
 	}
 
 	// Mounts clockfs in owner mode over the workspace, once at startup before the lockdown: the shell user
@@ -420,7 +429,8 @@ public static class Sandbox
 	// allowAttachments opens one reading hole: the staged attachments the model is told it can
 	// inspect again, which live in the state folder (outside the workspace, in the container). The other
 	// is always open: the compaction logs, where a compacted conversation is told its old tool calls are,
-	// both the originals and the copies its shell reads (CompactionLog.ReadableDir).
+	// both the originals and the copies its shell reads (CompactionLog.ReadableDir). The extra folder, when
+	// AddExtraFolder set one, is open for reading and writing like the workspace.
 	public static (string? Path, string Error) Confine(string path, bool write, bool allowAttachments)
 	{
 		string? resolved = null;
@@ -434,6 +444,8 @@ public static class Sandbox
 		string readable   = ResolveLinks(System.IO.Path.GetFullPath(CompactionLog.ReadableDir));
 		string beast      = System.IO.Path.Combine(root, ".beast");
 		string temp       = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetTempPath());
+		string extra      = _extra.Length > 0 ? ResolveLinks(_extra) : string.Empty;
+		string also       = extra.Length > 0 ? $", {temp} and {extra}" : $" and {temp}";
 
 		if (allowAttachments && !write && IsUnder(real, staged))
 		{
@@ -447,9 +459,9 @@ public static class Sandbox
 		{
 			error = $"Error: {path} is in the agent's own state (.beast), which is off limits.";
 		}
-		else if (!IsUnder(real, root) && !IsUnder(real, temp))
+		else if (!IsUnder(real, root) && !IsUnder(real, temp) && !(extra.Length > 0 && IsUnder(real, extra)))
 		{
-			error = $"Error: {path} is outside the workspace ({root}). File tools only work inside the workspace and {temp}.";
+			error = $"Error: {path} is outside the workspace ({root}). File tools only work inside the workspace{also}.";
 		}
 		else if (write && IsUnder(real, root) && IsLockedForWrite(real, root))
 		{

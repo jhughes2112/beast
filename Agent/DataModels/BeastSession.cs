@@ -138,6 +138,13 @@ public class BeastSession
 	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
 	public Mailbox? Mailbox { get; internal set; }
 
+	// The tasks this session started with start_task, one slot each, until collect_tasks takes their reports. Apart from the
+	// mailbox: a task never blocks assign_work or review_work, nor they a task. Null when it has none.
+	[JsonInclude]
+	[JsonPropertyName("tasks")]
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+	public List<Mailbox>? Tasks { get; internal set; }
+
 	// How many compactions this conversation has been through before this session. A compaction renames the
 	// session it leaves behind with the next number, and the successor carries on under the plain name.
 	[JsonInclude]
