@@ -75,6 +75,12 @@ public class BeastSession
 	[JsonPropertyName("costReportedToParent")]
 	public decimal CostReportedToParent { get; internal set; }
 
+	// How much of TotalCost the caller's model was told of with a report; the next report names the rest. A compaction
+	// successor starts below zero by what its predecessor spent and had not told yet.
+	[JsonInclude]
+	[JsonPropertyName("costToldToCaller")]
+	public decimal CostToldToCaller { get; internal set; }
+
 	// Working time, counted like money: the time this session spent sending to and receiving from its
 	// model, what its tools report they spent running, and what its child sessions worked. Time a request
 	// spent waiting at the gateway is not in it, and parallel work adds up, so it can exceed the time that
@@ -184,6 +190,7 @@ public class BeastSession
 		// Overwritten on load when the file carries it. Files written before it existed had already
 		// rolled their whole total up, so they read as fully reported rather than billing it again.
 		CostReportedToParent   = totalCost;
+		CostToldToCaller       = totalCost;
 		CumulativeInputTokens  = cumulativeInputTokens;
 		CumulativeOutputTokens = cumulativeOutputTokens;
 		CurrentContextSize     = currentContextSize;

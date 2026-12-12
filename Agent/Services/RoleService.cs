@@ -254,11 +254,11 @@ public class RoleService
 			role               = role.WithTools(tools);
 		}
 
-		// The roles that can write files can look up the models, and ask the user for one that is off when the client can show the
-		// question. Fixed for the process, so each session's tool list is stable.
+		// The roles that can write files can look up the models, choose the models other roles run on, and ask the user for one
+		// that is off when the client can show the question. Fixed for the process, so each session's tool list is stable.
 		if (role != null && role.Tools.Contains("write_file") && !role.Tools.Contains("list_models"))
 		{
-			List<string> tools = new List<string>(role.Tools) { "list_models", "model_details" };
+			List<string> tools = new List<string>(role.Tools) { "list_models", "model_details", "set_role_models" };
 			if (ModelRequests.ClientAsks)
 			{
 				tools.Add("request_model");

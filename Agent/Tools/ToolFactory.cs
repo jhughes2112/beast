@@ -282,6 +282,18 @@ public static class ToolFactory
 				});
 		}
 
+		// Which models a role's subagents and tasks run on is the top-level session's choice; a subagent never changes it.
+		if (role.Tools.Contains("set_role_models") && orchestrator != null && session != null && !session.IsSubagent)
+		{
+			ToolConfig roleTc = toolConfigs["set_role_models"];
+			Register(tools, "set_role_models", roleTc.Description,
+				Params(Req("role", "string", roleTc.Parameters["role"]), ReqArray("models", "string", roleTc.Parameters["models"])),
+				(args, toolCallId, ct, transport, sessionId) =>
+				{
+					return Task.FromResult(Answer(toolCallId, orchestrator.SetRoleModels(session, Str(args, "role"), StrArray(args, "models"))));
+				});
+		}
+
 		// The native path needs only the session's own model, so the tool is exposed whenever the
 		// role names it. The MediaReader role serves the subagent path alone; when it is missing,
 		// that path reports so at call time rather than the tool silently vanishing.

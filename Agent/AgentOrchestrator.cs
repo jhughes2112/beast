@@ -569,6 +569,75 @@ public class AgentOrchestrator : ISessionOrchestrator
 		return result;
 	}
 
+	// The set_role_models tool: puts these models first in a role's order, in the order given, and keeps the rest of its list
+	// after them as fallbacks. Each must be on and make what the role makes. The role a chat runs as is the user's to choose,
+	// so it is refused.
+	public string SetRoleModels(Session session, string roleName, List<string> models)
+	{
+		Session root = session;
+		for (Session? up = FindParent(root); up != null; up = FindParent(up))
+		{
+			root = up;
+		}
+
+		Role?            role    = _roleService.GetRole(roleName.Trim());
+		List<ModelEntry> entries = ModelDirectory.Entries(_settings.Settings, _registry);
+		List<string>     first   = new List<string>();
+		string           error   = string.Empty;
+		if (role == null || !RoleService.IsListed(role))
+		{
+			List<string> names = new List<string>();
+			foreach (Role listed in _roleService.Roles.Values)
+			{
+				if (RoleService.IsListed(listed) && !string.Equals(listed.Name, root.Role, StringComparison.OrdinalIgnoreCase))
+				{
+					names.Add(listed.Name);
+				}
+			}
+
+			error = $"Error: no role \"{roleName}\" to set. The roles: {string.Join(", ", names)}.";
+		}
+		else if (string.Equals(role.Name, root.Role, StringComparison.OrdinalIgnoreCase))
+		{
+			error = $"Error: {role.Name} is the role this chat runs as, and the user picks its model.";
+		}
+		else if (models.Count == 0)
+		{
+			error = "Error: name at least one model.";
+		}
+
+		for (int i = 0; i < models.Count && error.Length == 0; i++)
+		{
+			(ModelEntry? entry, string notFound) = ModelDirectory.Find(entries, models[i].Trim());
+			error = entry == null ? notFound
+				: !entry.Enabled ? $"Error: {entry.Id} is off. Ask for it with request_model first."
+				: !OutputModality.Produces(entry.Outputs, role!.Produces) ? $"Error: {entry.Id} does not make {role.Produces}, which {role.Name} makes."
+				: string.Empty;
+			if (entry != null && !ContainsIgnoreCase(first, entry.Id))
+			{
+				first.Add(entry.Id);
+			}
+		}
+
+		string result = error;
+		if (error.Length == 0)
+		{
+			ConfigRoleApplyPayload apply = new ConfigRoleApplyPayload { Role = role!.Name, Models = new List<string>(first) };
+			foreach (string kept in role.Models)
+			{
+				if (!ContainsIgnoreCase(apply.Models, kept))
+				{
+					apply.Models.Add(kept);
+				}
+			}
+
+			_slowCommands.Writer.TryWrite((session.Id, $"/config-role-apply {JsonSerializer.Serialize(apply, BeastJson.Compact.ConfigRoleApplyPayload)}"));
+			result = $"{role.Name} now tries {string.Join(", then ", apply.Models)}, from the settings reload in a few seconds on.";
+		}
+
+		return result;
+	}
+
 	// A task the client starts, not a chat: a child of the task role under the newest root, which no chat waits on. Its end
 	// reaches only the client, as a task-report frame; the root's conversation is not told. Not resumed after a restart.
 	public (bool ok, string text) StartClientTask(string name, string prompt)
@@ -1797,7 +1866,17 @@ public class AgentOrchestrator : ISessionOrchestrator
 		ConfigEndpointsPayload payload = new ConfigEndpointsPayload();
 		foreach (AutoProviderConfig auto in _settings.Settings.Auto)
 		{
-			payload.Endpoints.Add(new ConfigEndpointInfo { BaseUrl = auto.BaseUrl, Source = "auto", EnabledCount = auto.Models.Count });
+			// A disabled model keeps its entry for its overrides, so only the enabled ones count.
+			int enabled = 0;
+			foreach (AutoModelConfig m in auto.Models)
+			{
+				if (m.Enabled)
+				{
+					enabled++;
+				}
+			}
+
+			payload.Endpoints.Add(new ConfigEndpointInfo { BaseUrl = auto.BaseUrl, Source = "auto", EnabledCount = enabled });
 		}
 		foreach (ProviderConfig manual in _settings.Settings.Providers)
 		{

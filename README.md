@@ -19,7 +19,7 @@ Each Beast instance run manages a workflow of LLM agents **sandboxed in Docker**
 4. cd /wherever/you/want/to/work
 5. beast
  
-Notes: The build makes a native executable for the machine it runs on, in `bin/` next to the build script. Windows needs the .NET 10 SDK and the Visual Studio C++ build tools; macOS needs the .NET 10 SDK and the Xcode command-line tools (`xcode-select --install`); Linux builds inside a Docker container and needs nothing else. On a Mac, Podman works in place of Docker Desktop.
+Notes: The build makes a native executable for the machine it runs on, in `bin/` next to the build script. Windows needs the .NET 11 SDK and the Visual Studio C++ build tools; macOS needs the .NET 11 SDK and the Xcode command-line tools (`xcode-select --install`); Linux builds inside a Docker container and needs nothing else. On a Mac, Podman works in place of Docker Desktop.
 
 First launch will open the config picker automatically. Use /config to get back there later.
 

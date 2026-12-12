@@ -276,6 +276,11 @@ public class ToolService
 			("reason",   "Why this job needs it, in one plain sentence the user reads, such as \"To read the scanned receipts, which the local model cannot see.\""),
 			("estimate", "What the job will likely cost on it, in money, such as \"about $0.40 for 30 receipts\", or \"uses the ChatGPT plan's limit\" for a plan, or \"free\"."));
 
+		tools["set_role_models"] = Cfg(
+			"Choose the models a role's subagents and tasks run on, for every chat from now on. The models you name go first, in your order; the role keeps its other models after them, to fall back on when one is down. Every report from delegated work ends with what it cost, unless it was free: weigh that when you choose. The role a chat runs as is not yours to set; the user picks its model.",
+			("role",   "The role's name, such as Developer or Reviewer. A wrong name answers with the list."),
+			("models", "Model ids from list_models, most preferred first. Each must be on."));
+
 		tools["collect_tasks"] = Cfg(
 			"Read the reports of every task that has finished since you last called this, once you have been told one is ready. Tasks still working are listed by name.");
 

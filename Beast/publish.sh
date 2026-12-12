@@ -1,6 +1,6 @@
 #!/bin/sh
 # Publishes beast as a Native AOT executable for one Linux runtime identifier (linux-x64 or linux-arm64, the
-# container's own CPU). Runs inside the mcr.microsoft.com/dotnet/sdk:10.0 container with the repo bind-mounted
+# container's own CPU). Runs inside the mcr.microsoft.com/dotnet/sdk:11.0 container with the repo bind-mounted
 # at /src; build.sh on a Linux host picks the identifier and starts the container. Native AOT cannot cross
 # operating systems, so Windows and macOS publish on their own hosts (build.bat, build.sh on a Mac).
 # The build runs on a private copy of the source, so the host's build/obj folders are never touched and a

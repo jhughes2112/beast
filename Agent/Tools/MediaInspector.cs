@@ -433,7 +433,7 @@ public class MediaInspector
 			{
 				// Name the model that actually looked: the answer is second-hand, and both the
 				// caller and the user reading the tool block should know whose eyes produced it.
-				string answer = $"{result.Payload!.AssistantText}\n\n[read by {service.Model.Config.Name}]";
+				string answer = Session.WithCost($"{result.Payload!.AssistantText}\n\n[read by {service.Model.Config.Name}]", stage.TotalCost);
 				return new ToolResult(toolCallId, answer, string.Empty, 0, Math.Max(1, result.Payload.Usage.CompletionTokens));
 			}
 

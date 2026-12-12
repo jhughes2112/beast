@@ -933,6 +933,11 @@ public static class FakeLlmTests
 			return Task.FromResult(string.Empty);
 		}
 
+		public string SetRoleModels(Session session, string roleName, List<string> models)
+		{
+			return string.Empty;
+		}
+
 		public (bool ok, string text) ContinueDelegate(Session parent, string message)
 		{
 			return (false, "no subagents in this test");
@@ -994,6 +999,11 @@ public static class FakeLlmTests
 		public Task<string> RequestModelAsync(Session session, string model, string reason, string estimate, CancellationToken ct)
 		{
 			return Task.FromResult(string.Empty);
+		}
+
+		public string SetRoleModels(Session session, string roleName, List<string> models)
+		{
+			return string.Empty;
 		}
 
 		public (bool ok, string text) ContinueDelegate(Session parent, string message)

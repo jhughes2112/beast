@@ -2,7 +2,7 @@
 # Beast Build Script (macOS / Linux)
 # Builds beast as a Native AOT executable for this machine's OS and CPU, and the Agent as a container image
 # (beastagent) for the container VM's CPU. build.bat is the Windows equivalent. Each OS builds its own beast:
-# Native AOT cannot cross operating systems. On macOS beast publishes on the host and needs the .NET 10 SDK and
+# Native AOT cannot cross operating systems. On macOS beast publishes on the host and needs the .NET 11 SDK and
 # the Xcode command-line tools (xcode-select --install); on Linux it publishes inside the .NET SDK container.
 set -e
 cd "$(dirname "$0")"
@@ -54,7 +54,7 @@ rid="$os-$arch"
 if [ "$os" = osx ]; then
 	# macOS: Native AOT links with Apple's toolchain, which only a Mac has, so beast publishes here.
 	if ! command -v dotnet >/dev/null 2>&1; then
-		echo "ERROR: .NET SDK not found. Please install the .NET 10 SDK."
+		echo "ERROR: .NET SDK not found. Please install the .NET 11 SDK."
 		exit 1
 	fi
 	if ! xcrun --find clang >/dev/null 2>&1; then
@@ -69,9 +69,9 @@ if [ "$os" = osx ]; then
 else
 	# Linux: publish inside the .NET SDK container; Beast/publish.sh does the work. NuGet packages are cached in
 	# a named volume rather than ~/.nuget, which the container's root user would otherwise take over. Pulling
-	# first keeps the SDK, and so the compiler and runtime, on the latest .NET 10 patch.
-	echo "Building beast for $rid inside $ctr (mcr.microsoft.com/dotnet/sdk:10.0)..."
-	$ctr run --pull always --rm -v "$PWD:/src" -v beast-nuget:/root/.nuget/packages mcr.microsoft.com/dotnet/sdk:10.0 sh /src/Beast/publish.sh "$rid"
+	# first keeps the SDK, and so the compiler and runtime, on the latest .NET 11 patch.
+	echo "Building beast for $rid inside $ctr (mcr.microsoft.com/dotnet/sdk:11.0)..."
+	$ctr run --pull always --rm -v "$PWD:/src" -v beast-nuget:/root/.nuget/packages mcr.microsoft.com/dotnet/sdk:11.0 sh /src/Beast/publish.sh "$rid"
 fi
 echo
 

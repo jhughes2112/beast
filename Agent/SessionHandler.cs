@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -1008,6 +1009,7 @@ public class SessionHandler
 				successorData.ConferredSeed = predecessor.Data.ConferredSeed;
 				successorData.Compactions   = compactions;
 				Session successor           = new Session(successorData, role.SystemPrompt, transport, predecessor.IsSubagent);
+				successor.InheritUntoldCost(predecessor);
 
 				successor.AdoptMailbox(mailbox);
 				successor.AdoptTasks(tasks);
@@ -1335,8 +1337,22 @@ public class SessionHandler
 					}
 
 					break;
+				case "pop":
+					// Takes back the last N user messages and all that followed them: how a client edits a sent message,
+					// by popping it and sending the new text.
+					if (int.TryParse(args, NumberStyles.None, CultureInfo.InvariantCulture, out int count) && _activeSession.PopUserTurns(count))
+					{
+						_lastInputTokens = 0;
+						SaveSession(_activeSession);
+					}
+					else
+					{
+						transport.Error(_activeSession.Id, $"/pop {args}: this chat does not have that many messages of yours to take back.");
+					}
+
+					break;
 				case "help":
-					transport.Output(_activeSession.Id, "Commands: /compact, /model <id>, /effort <none|minimal|low|medium|high|max>, /pause, /resume, /cancel");
+					transport.Output(_activeSession.Id, "Commands: /compact, /model <id>, /effort <none|minimal|low|medium|high|max>, /pop <n>, /pause, /resume, /cancel");
 					break;
 				default:
 					transport.Error(_activeSession.Id, $"Unknown command: /{verb}");
@@ -1819,7 +1835,7 @@ public class SessionHandler
 
 	private List<string> BuildCompletionCandidates(RoleService roleService, LlmRegistry registry)
 	{
-		List<string> candidates  = new List<string> { "/compact", "/clear", "/config", "/role", "/reload", "/model", "/pause", "/resume", "/finish", "/help" };
+		List<string> candidates  = new List<string> { "/compact", "/clear", "/config", "/role", "/reload", "/model", "/pop", "/pause", "/resume", "/finish", "/help" };
 		Role?        activeRole  = ResolveRole(roleService);
 		LlmModel?    activeModel = activeRole != null
 			? registry.GetModelForRole(activeRole, _activeSession.Model, _activeSession.ContextLength + GetCompactionReserve())
@@ -1950,7 +1966,7 @@ public class SessionHandler
 			// Its work is over, so is everything it left running: a background job, a server, a browser.
 			SessionProcesses.End(_activeSession.Id);
 
-			orchestrator.CompleteSession(_activeSession.Id, ok, output, tokens);
+			orchestrator.CompleteSession(_activeSession.Id, ok, Session.WithCost(output, _activeSession.TakeUntoldCost()), tokens);
 			if (!_activeSession.Ephemeral)
 			{
 				SaveSession(_activeSession);

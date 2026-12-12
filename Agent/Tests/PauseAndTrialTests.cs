@@ -37,6 +37,7 @@ public static class PauseAndTrialTests
 			await TestResumeAfterCancelAsync(ctx, server, cts.Token);
 			await TestTrialAsync(ctx, server, cts.Token);
 			await TestReasoningSummaryAsync(ctx, server, cts.Token);
+			await TestPopAsync(ctx, server, cts.Token);
 			TestSummarizerRoles(ctx);
 			await TestToolListIsSteadyAsync(ctx, cts.Token);
 			await TestSummarizerCallAsync(ctx, server, cts.Token);
@@ -1024,6 +1025,59 @@ public static class PauseAndTrialTests
 			met = condition();
 		}
 		return met;
+	}
+
+	// /pop N takes back the last N user messages and what followed; the text sent after it goes on from there.
+	private static async Task TestPopAsync(TestContext ctx, FakeProvider server, CancellationToken ct)
+	{
+		await using Rig rig = await Rig.StartAsync(server, ct);
+		server.Enqueue(FakeReply.Say("counted"));
+		server.Enqueue(FakeReply.Say("one"));
+		rig.Session.Deliver(rig.Session.Id, "first");
+		ctx.Assert(await WaitForAsync(() => AssistantCount(rig.Session) == 1, ct), "Pop: the first message is answered");
+		server.Enqueue(FakeReply.Say("two"));
+		rig.Session.Deliver(rig.Session.Id, "second");
+		ctx.Assert(await WaitForAsync(() => AssistantCount(rig.Session) == 2, ct), "Pop: the second message is answered");
+
+		server.Enqueue(FakeReply.Say("edited answer"));
+		rig.Session.Deliver(rig.Session.Id, "/pop 1");
+		rig.Session.Deliver(rig.Session.Id, "second, edited");
+		ctx.Assert(await WaitForAsync(() => LastIs<AssistantMessage>(rig.Session) && UserTexts(rig.Session) == "first|second, edited", ct),
+			$"Pop: the edited message replaces the popped one ({UserTexts(rig.Session)})");
+		ctx.AssertEqual(2, AssistantCount(rig.Session), "Pop: the popped answer is gone");
+
+		int before = rig.Session.Data.Messages.Count;
+		rig.Session.Deliver(rig.Session.Id, "/pop 3");
+		ctx.Assert(await WaitForAsync(() => HasFrame(rig.Transport, FrameType.Error, "/pop 3"), ct), "Pop: more than the chat holds is refused");
+		ctx.AssertEqual(before, rig.Session.Data.Messages.Count, "Pop: and removes nothing");
+	}
+
+	private static string UserTexts(Session session)
+	{
+		List<string> texts = new List<string>();
+		foreach (CanonicalMessage message in session.Data.Messages)
+		{
+			if (message is UserMessage user)
+			{
+				texts.Add(user.Text);
+			}
+		}
+
+		return string.Join("|", texts);
+	}
+
+	private static bool HasFrame(TestCaptureTransport transport, FrameType wanted, string needle)
+	{
+		bool seen = false;
+		foreach ((FrameType type, string text) in transport.Snapshot())
+		{
+			if (type == wanted && text.Contains(needle, StringComparison.Ordinal))
+			{
+				seen = true;
+			}
+		}
+
+		return seen;
 	}
 
 	private static bool LastIs<T>(Session session)

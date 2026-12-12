@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Beast** is a .NET 10 (C#) multi-agent LLM automation framework. It has two components:
+**Beast** is a .NET 11 (C#) multi-agent LLM automation framework. It has two components:
 - **Beast** — Windows CLI host that manages Agent Docker containers via WebSocket
 - **Agent** — Core LLM runtime that runs inside Docker, executes tools, and talks to LLM providers
 
@@ -13,8 +13,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bat
 # Full build for this machine only: beast (Native AOT for the host OS/CPU) + beastagent image (for the
 # container VM's CPU). Output: bin/beast.exe (Windows) or bin/beast, installed to ~/.local/bin
-build.bat          # Windows: publishes on the host (.NET 10 SDK + Visual Studio C++ build tools)
-./build.sh         # macOS: publishes on the host (.NET 10 SDK + Xcode CLT); Linux: Beast/publish.sh in the SDK container
+build.bat          # Windows: publishes on the host (.NET 11 SDK + Visual Studio C++ build tools)
+./build.sh         # macOS: publishes on the host (.NET 11 SDK + Xcode CLT); Linux: Beast/publish.sh in the SDK container
 
 # Native AOT cannot cross operating systems, so each OS builds its own beast. Debug builds stay JIT.
 # Beast/native holds Beast's only native code (Windows audio, miniaudio); Beast.Native.targets builds it with MSVC.

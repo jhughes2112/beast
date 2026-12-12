@@ -968,6 +968,32 @@ public class Session
 		return unreported;
 	}
 
+	// The spend, its own subagents' included, since this session last reported to its caller; marks it told.
+	public decimal TakeUntoldCost()
+	{
+		lock (_costLock)
+		{
+			decimal untold         = _data.TotalCost - _data.CostToldToCaller;
+			_data.CostToldToCaller = _data.TotalCost;
+			return untold;
+		}
+	}
+
+	// A compaction successor carries on its predecessor's work, so its first report names what the predecessor had not told.
+	public void InheritUntoldCost(Session predecessor)
+	{
+		lock (_costLock)
+		{
+			_data.CostToldToCaller = _data.TotalCost - (predecessor.Data.TotalCost - predecessor.Data.CostToldToCaller);
+		}
+	}
+
+	// A report with what its work cost appended, for the caller's model to weigh what delegating costs. Free work adds nothing.
+	public static string WithCost(string report, decimal cost)
+	{
+		return cost > 0m ? $"{report}\n\n[Beast: this work cost ${cost.ToString("0.00##", System.Globalization.CultureInfo.InvariantCulture)}.]" : report;
+	}
+
 	// The system prompt the conversation carries now; "" before it has one.
 	public string SystemPrompt
 	{
@@ -1529,6 +1555,37 @@ public class Session
 				_bundle.OnUserMessage(line);
 			}
 		}
+	}
+
+	// ---- Pop ----
+
+	// Removes the last count user messages and everything after the earliest of them, so the conversation goes on from
+	// before it. False, with nothing removed, when count is below 1 or the conversation holds fewer user messages. The
+	// protocol is dropped because a CLI-driven one keeps its own copy of the history; the next turn rehydrates from canonical.
+	public bool PopUserTurns(int count)
+	{
+		List<CanonicalMessage> messages = _data.Messages;
+		int                    cut      = -1;
+		int                    seen     = 0;
+		for (int i = messages.Count - 1; i >= 0 && cut < 0 && count > 0; i--)
+		{
+			if (messages[i] is UserMessage)
+			{
+				seen++;
+				if (seen == count)
+				{
+					cut = i;
+				}
+			}
+		}
+
+		if (cut >= 0)
+		{
+			messages.RemoveRange(cut, messages.Count - cut);
+			_bundle.InvalidateProtocol();
+		}
+
+		return cut >= 0;
 	}
 
 	// ---- Replay / hydration ----

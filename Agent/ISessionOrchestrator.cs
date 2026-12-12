@@ -34,6 +34,9 @@ public interface ISessionOrchestrator
 	// request_model: asks the user to turn a model on, and turns it on at a yes. The text is what the tool answers.
 	Task<string> RequestModelAsync(Session session, string model, string reason, string estimate, CancellationToken ct);
 
+	// set_role_models: puts models first in a role's order. The text is what the tool answers.
+	string SetRoleModels(Session session, string roleName, List<string> models);
+
 	// Runs one job on the Summarizer as a child session under parent. See the SpawnSummarizer delegate.
 	Task<(bool ok, string text, int responseTokens)> RunSummarizerAsync(Session parent, string name, string? displayName, string systemPrompt, string userPrompt, List<string> tools, int maxTurns, CancellationToken ct);
 

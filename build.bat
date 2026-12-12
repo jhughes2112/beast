@@ -2,7 +2,7 @@
 REM Beast Build Script (Windows)
 REM Builds beast as a Native AOT executable for this machine (Windows, this CPU), and the Agent as a Docker
 REM image (beastagent) for the Docker VM's CPU. build.sh is the macOS/Linux equivalent. Each OS builds its own
-REM beast: Native AOT cannot cross operating systems. Needs the .NET 10 SDK and the Visual Studio C++ build
+REM beast: Native AOT cannot cross operating systems. Needs the .NET 11 SDK and the Visual Studio C++ build
 REM tools (the AOT linker, and MSVC for Beast's native audio library), plus Docker.
 
 setlocal EnableDelayedExpansion
@@ -28,7 +28,7 @@ echo.
 REM Check for the .NET SDK
 dotnet --version >nul 2>&1
 if %ERRORLEVEL% neq 0 (
-    echo ERROR: .NET SDK not found. Please install the .NET 10 SDK.
+    echo ERROR: .NET SDK not found. Please install the .NET 11 SDK.
     popd
     exit /b 1
 )

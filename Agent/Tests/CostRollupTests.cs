@@ -20,6 +20,30 @@ public static class CostRollupTests
 		TestLegacyFileReadsAsReported(ctx);
 		TestWorkRollsUpLikeCost(ctx);
 		TestToolsReportTheirWork(ctx).GetAwaiter().GetResult();
+		TestReportsTellTheirCost(ctx);
+	}
+
+	// The caller's model reads what each report's work cost, once, and nothing for free work.
+	private static void TestReportsTellTheirCost(TestContext ctx)
+	{
+		TestCaptureTransport transport = new TestCaptureTransport();
+		Session              child     = BuildSession("p_1", transport);
+
+		ctx.AssertEqual("done", Session.WithCost("done", child.TakeUntoldCost()), "ToldCost: free work adds nothing to the report");
+		child.RecordCost(0.0123m);
+		ctx.AssertEqual("done\n\n[Beast: this work cost $0.0123.]", Session.WithCost("done", child.TakeUntoldCost()), "ToldCost: a report names its cost");
+		child.RecordCost(1.5m);
+		ctx.AssertEqual(1.5m, child.TakeUntoldCost(), "ToldCost: the next report names only the new spend");
+
+		string        json   = JsonSerializer.Serialize(child.Data, BeastJson.Persist.BeastSession);
+		BeastSession? loaded = JsonSerializer.Deserialize(json, BeastJson.Persist.BeastSession);
+		ctx.AssertEqual(child.Data.TotalCost, loaded?.CostToldToCaller ?? -1m, "ToldCost: what was told is kept in the session's file");
+
+		child.RecordCost(0.25m);
+		Session successor = BuildSession("p_1-2", transport);
+		successor.InheritUntoldCost(child);
+		successor.RecordCost(0.5m);
+		ctx.AssertEqual(0.75m, successor.TakeUntoldCost(), "ToldCost: a compaction successor tells what its predecessor had not");
 	}
 
 	private static void TestWorkRollsUpLikeCost(TestContext ctx)

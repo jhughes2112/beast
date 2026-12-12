@@ -68,7 +68,7 @@ public class WebSearchTool
 
 			if (answer.Ok)
 			{
-				string text = $"{answer.Text}\n\n[searched via {provider.DisplayName}]";
+				string text = Session.WithCost($"{answer.Text}\n\n[searched via {provider.DisplayName}]", answer.Cost);
 				return new ToolResult(toolCallId, text, string.Empty, 0, ToolDispatch.EstimateTokens(text));
 			}
 

@@ -1,7 +1,7 @@
 # -----------------------------
 # Stage 1: Build
 # -----------------------------
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 
 # Native AOT toolchain: the Agent publishes as a native Linux binary for the image's own CPU.
@@ -80,15 +80,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # Register the LFS filters system-wide so every clone/pull smudges LFS content automatically
     && git lfs install --system
 
-# .NET 10 SDK — installed via the official Microsoft package feed so the agent can build
-# and run .NET projects, not just host its own binary.
-RUN curl -fsSL https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb \
-        -o /tmp/packages-microsoft-prod.deb \
-    && dpkg -i /tmp/packages-microsoft-prod.deb \
-    && rm /tmp/packages-microsoft-prod.deb \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends dotnet-sdk-10.0 \
-    && rm -rf /var/lib/apt/lists/* \
+# .NET 11 SDK, so the agent can build and run .NET projects, not just host its own binary. Ubuntu 24.04's archive carries .NET
+# only to 10 and Microsoft's feed no longer packages it for this release, so the SDK comes from Microsoft's own SDK image, for
+# this image's CPU. It needs libicu74, libssl3 and zlib1g, installed above.
+COPY --from=mcr.microsoft.com/dotnet/sdk:11.0 /usr/share/dotnet /usr/share/dotnet
+RUN ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet \
     # Warm the SDK's first-run experience here, during the build. On the first "real" CLI command the SDK
     # prints the "Welcome to .NET" banner, the telemetry notice, and the dev HTTPS certificate notice, then
     # writes one-time sentinel files (~/.dotnet/*Sentinel) so it never repeats them. Doing it once now bakes
