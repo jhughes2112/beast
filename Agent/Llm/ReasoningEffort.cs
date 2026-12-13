@@ -78,9 +78,9 @@ public static class ReasoningEffort
 		return string.IsNullOrEmpty(word) || string.Equals(word, Off, StringComparison.OrdinalIgnoreCase);
 	}
 
-	// The option a model thinks at when nobody has chosen one: the endpoint's stated default when it is one
-	// of the options, else the option that names the middle (medium, med, mid, middle and the like), else
-	// the middle option by position. Off for a model with no options.
+	// The option a model thinks at when nobody has chosen one: the option that names the middle (medium,
+	// med, mid, middle and the like), else the endpoint's stated default when it is one of the options, else
+	// the middle option by position, the upper one of two. Off for a model with no options.
 	public static string DefaultOf(IReadOnlyList<string> options, string? stated)
 	{
 		string? middle = null;
@@ -97,13 +97,13 @@ public static class ReasoningEffort
 		{
 			result = Off;
 		}
-		else if (!string.IsNullOrEmpty(stated) && Contains(options, stated))
-		{
-			result = Spelled(options, stated);
-		}
 		else if (middle != null)
 		{
 			result = middle;
+		}
+		else if (!string.IsNullOrEmpty(stated) && Contains(options, stated))
+		{
+			result = Spelled(options, stated);
 		}
 		else
 		{

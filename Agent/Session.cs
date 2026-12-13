@@ -865,6 +865,12 @@ public class Session
 	// requires discarding the in-progress protocol (e.g. via the /model command).
 	public void UpdateModel(LlmModel model) { _data.Model = model.ConfigId; _data.ContextWindow = model.Config.ContextWindow; _modelDisplaySuffix = ReasoningEffort.DisplaySuffix(model.Config.ReasoningEffort); }
 
+	// The effort the model runs at, shown after the model's name in the stats: " (medium)".
+	public void ShowEffort(LlmModel model)
+	{
+		_modelDisplaySuffix = ReasoningEffort.DisplaySuffix(model.Config.ReasoningEffort);
+	}
+
 	// Set by the orchestrator's /reload command to signal the handler to re-fetch its role and
 	// recreate its LlmService on the next loop iteration. The handler checks this at the top of
 	// its loop and clears it after processing.

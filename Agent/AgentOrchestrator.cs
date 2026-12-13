@@ -1520,7 +1520,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// and never reaches the agent, which presents as a silent hang.
 	public static readonly HashSet<string> GlobalCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 	{
-		"quit", "finish", "reload", "help", "delete-session", "test", "clear", "force-model", "unattended", "client-ready",
+		"quit", "finish", "reload", "help", "delete-session", "rename-session", "test", "clear", "force-model", "unattended", "client-ready",
 		"config-endpoints", "config-catalog", "config-apply", "config-test", "config-search-apply", "config-endpoint-move", "config-hallmonitor",
 		"config-roles", "config-role-apply", "client-task"
 	};
@@ -2796,6 +2796,34 @@ public class AgentOrchestrator : ISessionOrchestrator
 					if (!AnyRootRegistered())
 					{
 						StartReplacementRoot();
+					}
+				}
+				break;
+			}
+			case "rename-session":
+			{
+				// "/rename-session <id> <name>": the user's own name for a session. It replaces the role name, so the
+				// automatic naming leaves it alone.
+				string   rest   = spaceIdx >= 0 ? trimmed.Substring(spaceIdx + 1).Trim() : "";
+				int      cut    = rest.IndexOf(' ');
+				string   target = cut > 0 ? rest.Substring(0, cut) : rest;
+				string   name   = cut > 0 ? rest.Substring(cut + 1).Trim() : "";
+				Session? found  = null;
+				lock (_sessionLock)
+				{
+					_allSessions.TryGetValue(target, out found);
+				}
+
+				if (found == null || name.Length == 0)
+				{
+					_transport.Error(sessionId, "Usage: /rename-session <session id> <name>, for a session that exists.");
+				}
+				else
+				{
+					found.Rename(name);
+					if (!found.Ephemeral)
+					{
+						SessionService.Save(found.Data);
 					}
 				}
 				break;

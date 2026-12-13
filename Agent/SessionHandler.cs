@@ -107,6 +107,12 @@ public class SessionHandler
 			_activeSession.ReplayToTransport();
 		}
 
+		LlmModel? shownModel = registry.GetModel(_activeSession.Model);
+		if (shownModel != null)
+		{
+			_activeSession.ShowEffort(shownModel);
+		}
+
 		_activeSession.SendStats();
 		_activeSession.AnnounceToClient();
 
@@ -378,6 +384,7 @@ public class SessionHandler
 				break;
 			}
 
+			_activeSession.ShowEffort(service.Model);
 			Tool[] offered = WithMemoryTool(service.Seeded ? WithoutHostCommand(tools) : tools);
 
 			contextFull = await CheckContextFullAsync(service, offered, transport, _scope.Token);

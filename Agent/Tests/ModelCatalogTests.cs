@@ -869,8 +869,10 @@ public static class ModelCatalogTests
 		ctx.AssertEqual("xhigh", ReasoningEffort.InForce("XHIGH", qwen, "medium", false), "InForce: matched without regard to case, kept as the model spells it");
 		ctx.AssertEqual("low", ReasoningEffort.InForce("none", qwen, "low", true), "InForce: none is refused where thinking cannot be turned off");
 
-		ctx.AssertEqual("xhigh", ReasoningEffort.DefaultOf(qwen, "xhigh"), "DefaultOf: the endpoint's stated default");
-		ctx.AssertEqual("medium", ReasoningEffort.DefaultOf(qwen, "bogus"), "DefaultOf: else medium when offered");
+		ctx.AssertEqual("medium", ReasoningEffort.DefaultOf(qwen, "xhigh"), "DefaultOf: medium when offered, over the endpoint's stated default");
+		ctx.AssertEqual("medium", ReasoningEffort.DefaultOf(qwen, "bogus"), "DefaultOf: and over a word it does not offer");
+		ctx.AssertEqual("max", ReasoningEffort.DefaultOf(new List<string> { "low", "high", "max" }, "max"), "DefaultOf: the stated default with no middle word");
+		ctx.AssertEqual("high", ReasoningEffort.DefaultOf(new List<string> { "low", "high" }, null), "DefaultOf: the upper of two middle options");
 		ctx.AssertEqual("mid", ReasoningEffort.DefaultOf(new List<string> { "low", "mid", "high", "max" }, null), "DefaultOf: or mid, where the middle by position would be high");
 		ctx.AssertEqual("Med", ReasoningEffort.DefaultOf(new List<string> { "Light", "Med", "Heavy", "Extreme" }, null), "DefaultOf: or Med, as the model spells it");
 		ctx.AssertEqual("balanced", ReasoningEffort.DefaultOf(new List<string> { "fast", "balanced", "thorough", "exhaustive" }, null), "DefaultOf: or a word like balanced");
