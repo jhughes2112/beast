@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 // the last Output of the followed conversation after the prompt, written when the run ends. Errors and alerts go
 // to stderr as they arrive, and with --verbose every message does. A question takes its default answer, and a
 // host command HallMonitor was unsure about is refused. The run ends once the prompt is answered and no session
-// is busy; with no answer the exit code is 1.
+// shows busy (a turn, a process or a delegate's work out); with no answer the exit code is 1.
 public class DisplayPrint : IDisplay
 {
 	private readonly ClientLog           _log;

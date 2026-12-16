@@ -59,6 +59,18 @@ public class BeastApp : IAsyncDisposable
 		return _busySessions.Contains(sessionId) || state.Processes > 0;
 	}
 
+	// True when no session shows busy: none has a turn running, a process running or a delegate's work out.
+	private bool NothingShowsBusy()
+	{
+		bool quiet = true;
+		foreach ((string id, SessionState state) in _sessions)
+		{
+			quiet = quiet && !ShowsBusy(id, state);
+		}
+
+		return quiet;
+	}
+
 	private readonly ILauncher      _agentContext;
 	private readonly List<string>   _messages;
 	private readonly IDisplay       _display;
@@ -848,7 +860,7 @@ state.StatsContextTokens, state.StatsCachedTokens);
 					}
 				}
 				// Content "subagent" marks a sub-session completion; it gets its own sound.
-				_display.OnIdle(content == "subagent" ? _subagentSounds : _idleSounds, _busySessions.Count == 0);
+				_display.OnIdle(content == "subagent" ? _subagentSounds : _idleSounds, NothingShowsBusy());
 				NotifySessionList();
 				break;
 
@@ -878,6 +890,12 @@ state.StatsContextTokens, state.StatsCachedTokens);
 					{
 						_display.SetAgentBusy(after, session.BusyStartTick);
 					}
+				}
+
+				// The last process or delegate wait ending, with no session busy, is the end of the work as much as an Idle is.
+				if (before && !after && NothingShowsBusy())
+				{
+					_display.OnIdle(new List<string>(), true);
 				}
 
 				NotifySessionList();

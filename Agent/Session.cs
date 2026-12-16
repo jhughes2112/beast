@@ -362,11 +362,17 @@ public class Session
 	// Safe for concurrent callers (parallel tool calls adding/removing children).
 	private int _busyCount;
 
+	// Set when a delegate's report is filed and cleared when this session's next turn starts: until then the report
+	// still counts as work out (ReportActivity), so the client never sees a moment with nothing running between the
+	// delegate's Idle and this session's Busy.
+	private volatile bool _reportUnseen;
+
 	public void SendBusy()
 	{
 		if (Interlocked.Increment(ref _busyCount) == 1)
 		{
 			_transport.Busy(_data.Id);
+			_reportUnseen = false;
 		}
 		ReportActivity();
 	}
@@ -409,9 +415,10 @@ public class Session
 
 	private void ReportActivity()
 	{
-		// A delegate counts toward the processes, but a session waiting only on it is waiting, not working.
+		// A delegate counts toward the processes, but a session waiting only on it is waiting, not working. Its report
+		// counts too until this session's next turn starts.
 		int    jobs      = Volatile.Read(ref _processes);
-		bool   delegated = MailboxWaiting;
+		bool   delegated = MailboxWaiting || _reportUnseen;
 		int    processes = jobs + (delegated ? 1 : 0);
 		string kind      = Volatile.Read(ref _modelCalls) > 0 ? SessionActivity.Receiving
 			: jobs > 0 ? SessionActivity.Working
@@ -664,6 +671,7 @@ public class Session
 			{
 				_data.Mailbox = new Mailbox(childId, mailbox.Name, true, success, report, tokens);
 				filled        = true;
+				_reportUnseen = true;
 			}
 		}
 
@@ -724,6 +732,7 @@ public class Session
 		{
 			mailbox       = _data.Mailbox;
 			_data.Mailbox = null;
+			_reportUnseen = false;
 		}
 
 		EndWaitingOnMailbox();
