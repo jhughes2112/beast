@@ -362,17 +362,18 @@ public class Session
 	// Safe for concurrent callers (parallel tool calls adding/removing children).
 	private int _busyCount;
 
-	// Set when a delegate's report is filed and cleared when this session's next turn starts: until then the report
-	// still counts as work out (ReportActivity), so the client never sees a moment with nothing running between the
-	// delegate's Idle and this session's Busy.
-	private volatile bool _reportUnseen;
+	// The notice of a delegate's filed report, set when the report is filed and cleared when this session's next turn
+	// starts or the notice leaves the pending queue, mid-turn or not. Until then the report still counts as work out
+	// (ReportActivity), so the client never sees a moment with nothing running between the delegate's Idle and this
+	// session's Busy. A notice drained into a running turn must clear it too: no next turn may come.
+	private volatile string? _unseenNotice;
 
 	public void SendBusy()
 	{
 		if (Interlocked.Increment(ref _busyCount) == 1)
 		{
 			_transport.Busy(_data.Id);
-			_reportUnseen = false;
+			_unseenNotice = null;
 		}
 		ReportActivity();
 	}
@@ -416,9 +417,9 @@ public class Session
 	private void ReportActivity()
 	{
 		// A delegate counts toward the processes, but a session waiting only on it is waiting, not working. Its report
-		// counts too until this session's next turn starts.
+		// counts too until its notice reaches the model or this session's next turn starts.
 		int    jobs      = Volatile.Read(ref _processes);
-		bool   delegated = MailboxWaiting || _reportUnseen;
+		bool   delegated = MailboxWaiting || _unseenNotice != null;
 		int    processes = jobs + (delegated ? 1 : 0);
 		string kind      = Volatile.Read(ref _modelCalls) > 0 ? SessionActivity.Receiving
 			: jobs > 0 ? SessionActivity.Working
@@ -692,7 +693,7 @@ public class Session
 			{
 				_data.Mailbox = new Mailbox(childId, mailbox.Name, true, success, report, tokens);
 				filled        = true;
-				_reportUnseen = true;
+				_unseenNotice = MailNotice(mailbox.Name);
 			}
 		}
 
@@ -753,7 +754,7 @@ public class Session
 		{
 			mailbox       = _data.Mailbox;
 			_data.Mailbox = null;
-			_reportUnseen = false;
+			_unseenNotice = null;
 		}
 
 		EndWaitingOnMailbox();
@@ -1322,6 +1323,7 @@ public class Session
 		{
 			bool dequeued = _pending.TryDequeue(out line);
 			ForgetConsumedClientText(line);
+			ForgetConsumedNotice(line);
 			return dequeued;
 		}
 	}
@@ -1351,6 +1353,18 @@ public class Session
 		if (_clientTexts.Count > 0 && ReferenceEquals(line, _clientTexts[0]))
 		{
 			_clientTexts.RemoveAt(0);
+		}
+	}
+
+	// The report's notice leaving the queue is the model being told: the report no longer counts as work out. Not
+	// reported to the client here: the turn that takes the notice reports when it ends, and a report now, before a
+	// turn starts, would show the client a moment with nothing running.
+	private void ForgetConsumedNotice(string? line)
+	{
+		string? notice = _unseenNotice;
+		if (notice != null && line == notice)
+		{
+			_unseenNotice = null;
 		}
 	}
 
@@ -1588,6 +1602,7 @@ public class Session
 
 				_pending.TryDequeue(out string? _);
 				ForgetConsumedClientText(line);
+				ForgetConsumedNotice(line);
 				_bundle.OnUserMessage(line);
 			}
 		}

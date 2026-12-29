@@ -29,6 +29,7 @@ public static class PauseAndTrialTests
 		try
 		{
 			TestTreeRules(ctx);
+			TestReportNoticeActivity(ctx);
 			TestFinishedSessionsCannotContinue(ctx);
 			await TestPausedBeforeAnyTurnAsync(ctx, server, cts.Token);
 			await TestPauseTakesEffectAtEndOfTurnAsync(ctx, server, cts.Token);
@@ -95,6 +96,52 @@ public static class PauseAndTrialTests
 		}
 		ctx.AssertEqual(6, frames, "Pause: the client hears each change of state");
 		busy.SendIdle();
+	}
+
+	// A delegate's report counts as work out until its notice reaches the model. Filed while the session is idle, it holds
+	// until the next turn starts, so the client never sees a moment with nothing running. Filed and drained into a running
+	// turn, it lets go when that turn ends: no next turn comes, and beast -p waits for nothing running before it exits.
+	private static void TestReportNoticeActivity(TestContext ctx)
+	{
+		TestCaptureTransport idleTransport = new TestCaptureTransport();
+		Session              idle          = NewSession("notice", idleTransport);
+		idle.OpenMailbox("notice_1", "Developer build_it");
+		idle.FillMailbox("notice_1", true, "report", 3);
+		idle.AddUserMessage(Session.MailNotice("Developer build_it"));
+		while (idle.TryDequeuePending(out string? _))
+		{
+		}
+		ctx.AssertEqual("waiting 1", LastActivity(idleTransport), "Mailbox: a report taken at the turn boundary still counts until the turn starts");
+		idle.SendBusy();
+		idle.SendIdle();
+		ctx.AssertEqual("idle 0", LastActivity(idleTransport), "Mailbox: and that turn's end leaves nothing running");
+
+		TestCaptureTransport busyTransport = new TestCaptureTransport();
+		Session              busy          = NewSession("notice2", busyTransport);
+		busy.OpenMailbox("notice2_1", "Developer build_it");
+		busy.SendBusy();
+		busy.FillMailbox("notice2_1", true, "report", 3);
+		busy.AddUserMessage(Session.MailNotice("Developer build_it"));
+		ctx.AssertEqual("waiting 1", LastActivity(busyTransport), "Mailbox: a report filed mid-turn counts as work out");
+		while (busy.TryDequeuePending(out string? _))
+		{
+		}
+		busy.SendIdle();
+		ctx.AssertEqual("idle 0", LastActivity(busyTransport), "Mailbox: a report drained into the running turn leaves nothing running when it ends");
+	}
+
+	// The last Activity frame the transport carried, as "<kind> <processes>".
+	private static string LastActivity(TestCaptureTransport transport)
+	{
+		string last = string.Empty;
+		foreach ((FrameType type, string text) in transport.Snapshot())
+		{
+			if (type == FrameType.Activity)
+			{
+				last = text;
+			}
+		}
+		return last;
 	}
 
 	private static async Task TestPausedBeforeAnyTurnAsync(TestContext ctx, FakeProvider server, CancellationToken ct)
