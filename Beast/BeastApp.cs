@@ -154,7 +154,14 @@ public class BeastApp : IAsyncDisposable
 			// Still launching: there is no agent to ask yet, so abandon the launch.
 			_cts?.Cancel();
 		}
-		else if (!inWorktree || _unattended)
+		else if (_unattended)
+		{
+			// A -p run keeps nothing, so the agent has nothing to save: shutdown removes its container at once
+			// rather than waiting for /quit to wind it down.
+			_quitting = true;
+			_cts?.Cancel();
+		}
+		else if (!inWorktree)
 		{
 			_ = SendQuitAsync();
 		}
@@ -1052,7 +1059,8 @@ state.StatsContextTokens, state.StatsCachedTokens);
 		return _sessionDisplayNames.TryGetValue(sessionId, out string? announced) ? announced : sessionId;
 	}
 
-	// Retries WebSocket connection until success or cancellation, with 200ms delays.
+	// Retries WebSocket connection until success or cancellation, with 50 ms delays: the agent's server comes up
+	// mid-wait, and a shorter delay connects sooner after it does.
 	private static async Task<ITransportClient> RetryConnectAsync(string url, ILauncher launcher, ClientLog log, CancellationToken cancellationToken)
 	{
 		while (!cancellationToken.IsCancellationRequested)
@@ -1084,7 +1092,7 @@ state.StatsContextTokens, state.StatsCachedTokens);
 						"Agent backend exited before its server started. Container log follows:\n" + body);
 				}
 
-				await Task.Delay(200, cancellationToken);
+				await Task.Delay(50, cancellationToken);
 			}
 		}
 		throw new OperationCanceledException(cancellationToken);

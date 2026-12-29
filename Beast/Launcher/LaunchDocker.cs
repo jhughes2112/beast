@@ -19,7 +19,9 @@ public class LaunchDocker : ILauncher
 	private readonly ClientLog       _log;
 	private readonly SessionRecord   _session;
 	private readonly AgentContainer? _existing;
+	private readonly bool            _throwaway;
 	private          string?         _containerId;
+	private          string          _name = string.Empty;
 	private          int             _hostPort;
 
 	// Every agent container carries the id of the session it serves, read back to pair sessions with
@@ -154,13 +156,15 @@ public class LaunchDocker : ILauncher
 		return states.Count > 0 ? states[0] : null;
 	}
 
-	// existing: the session's container, to start again; null to create one.
-	public LaunchDocker(string image, ClientLog log, SessionRecord session, AgentContainer? existing)
+	// existing: the session's container, to start again; null to create one. throwaway (beast -p): the container
+	// removes itself when its agent exits, so it goes even when Beast is killed, and StopAsync removes it at once.
+	public LaunchDocker(string image, ClientLog log, SessionRecord session, AgentContainer? existing, bool throwaway)
 	{
-		_image    = image;
-		_log      = log;
-		_session  = session;
-		_existing = existing;
+		_image     = image;
+		_log       = log;
+		_session   = session;
+		_existing  = existing;
+		_throwaway = throwaway;
 	}
 
 	public int HostPort
@@ -202,6 +206,22 @@ public class LaunchDocker : ILauncher
 		return agents;
 	}
 
+	// The name of every container on this machine, for a new session's container name to avoid. One CLI call, where
+	// ListAgents makes three; best effort, as ListAgents is.
+	public static HashSet<string> ContainerNames()
+	{
+		HashSet<string> names            = new HashSet<string>(StringComparer.Ordinal);
+		(int exitCode, string listed, _) = ContainerCli.Run(new List<string> { "ps", "--all", "--format", "{{.Names}}" });
+		if (exitCode == 0)
+		{
+			foreach (string line in listed.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+			{
+				names.Add(line);
+			}
+		}
+		return names;
+	}
+
 	// Deletes a stopped agent container. Nothing of the user's is in it (the workspace, the worktree and the
 	// session's conversations are host folders); only what was installed inside goes. Returns why not, or empty.
 	public static string RemoveStopped(AgentContainer agent)
@@ -240,6 +260,7 @@ public class LaunchDocker : ILauncher
 	// created under name. The caller never hands over a running container: that session is busy elsewhere.
 	public async Task<int> StartAsync(string name, CancellationToken cancellationToken)
 	{
+		_name = name;
 		int port;
 		if (_existing != null && _existing.CurrentImage)
 		{
@@ -344,6 +365,12 @@ public class LaunchDocker : ILauncher
 
 	private async Task<int> CreateAsync(string name, CancellationToken cancellationToken)
 	{
+		// The host queries are independent, so they run together; each is awaited where its answer is used.
+		Task<string>                       gitNameTask  = HostGitConfigAsync(_session.Folder, "user.name",  cancellationToken);
+		Task<string>                       gitEmailTask = HostGitConfigAsync(_session.Folder, "user.email", cancellationToken);
+		Task<(string Kernel, bool Nvidia)> runtimeTask  = RuntimeInfoAsync(cancellationToken);
+		Task<List<string>>                 hostsTask    = HostAliasesAsync(cancellationToken);
+
 		// Worktree session: the repository is bound to /git as the reference checkout and the session's
 		// worktree folder to /workspace, where all tools operate. The agent runs `git worktree add /workspace`
 		// against /git once it is up, using the branch passed as the --worktree-branch startup argument.
@@ -381,8 +408,8 @@ public class LaunchDocker : ILauncher
 		// the agent's commit_and_rebase and the model's own shell both see them. Resolved from the launch
 		// folder so a repo-local identity wins over the global one, exactly as the host's git would do.
 		List<string> env      = new List<string>();
-		string       gitName  = await HostGitConfigAsync(_session.Folder, "user.name",  cancellationToken);
-		string       gitEmail = await HostGitConfigAsync(_session.Folder, "user.email", cancellationToken);
+		string       gitName  = await gitNameTask;
+		string       gitEmail = await gitEmailTask;
 		if (gitName.Length > 0 && gitEmail.Length > 0)
 		{
 			env.Add($"GIT_AUTHOR_NAME={gitName}");
@@ -398,7 +425,7 @@ public class LaunchDocker : ILauncher
 
 		// Docker's WSL2 backend can hand the container the host GPU: /dev/dxg plus the WSL driver libraries
 		// let the browser's WebGL run on the real GPU instead of software rendering.
-		(string kernel, bool nvidia) = await RuntimeInfoAsync(cancellationToken);
+		(string kernel, bool nvidia) = await runtimeTask;
 		List<string> devices         = new List<string>();
 
 		// clockfs, which makes file times repeatable for a seeded model. Whether one is seeded is only known
@@ -416,15 +443,16 @@ public class LaunchDocker : ILauncher
 		// families too). Requesting the "nvidia" driver on a host without that runtime fails container
 		// creation outright, hence the gate. /dev/dri is not mapped: Beast's hosts are Windows, and neither
 		// Docker Desktop VM (WSL2 or Hyper-V) exposes it, and a missing host device also fails creation.
-		List<string> extraHosts = await HostAliasesAsync(cancellationToken);
+		List<string> extraHosts = await hostsTask;
 
 		// The runtime's default hostname is the container's random ID, which anything printing the hostname
 		// would show. The label says which session this is, read back by every launch (ListAgents) to pair it
 		// with its record. Port 13131 is published on 127.0.0.1 with no host port, so the runtime assigns a
-		// free one when the container starts.
+		// free one when the container starts. One run call creates and starts it, which saves a CLI call (about 150 ms).
 		List<string> args = new List<string>
 		{
-			"create",
+			"run",
+			"--detach",
 			"--name", name,
 			"--hostname", "beast",
 			"--workdir", "/workspace",
@@ -435,6 +463,11 @@ public class LaunchDocker : ILauncher
 			// commands, which the agent as the first process would leave as zombies.
 			"--init"
 		};
+		if (_throwaway)
+		{
+			args.Add("--rm");
+		}
+
 		foreach (string variable in env)
 		{
 			args.Add("--env");
@@ -468,11 +501,8 @@ public class LaunchDocker : ILauncher
 
 		string created = await ContainerCli.RunCheckedAsync(args, cancellationToken);
 		_containerId   = LastLine(created);
-		_log.Verbose($"[docker] Container created: {_containerId}");
-
-		await ContainerCli.RunCheckedAsync(new List<string> { "start", _containerId }, cancellationToken);
-		_hostPort = await PublishedPortAsync(_containerId, cancellationToken);
-		_log.Verbose($"[docker] Container started: {name} on host port {_hostPort}");
+		_hostPort      = await PublishedPortAsync(_containerId, cancellationToken);
+		_log.Verbose($"[docker] Container created and started: {name} ({_containerId}) on host port {_hostPort}");
 		return _hostPort;
 	}
 
@@ -580,17 +610,24 @@ public class LaunchDocker : ILauncher
 		if (_containerId != null)
 		{
 			(int exitCode, string stdout, string stderr) = await ContainerCli.RunAsync(new List<string> { "logs", _containerId }, cancellationToken);
-			logs = exitCode == 0 ? $"{stdout}{stderr}" : $"(failed to read container logs: {stderr.Trim()})";
+			logs = exitCode == 0 ? $"{stdout}{stderr}"
+				: _throwaway ? "(a -p run's container removes itself when its agent exits, so its log is gone; run beast without -p to see it)"
+				: $"(failed to read container logs: {stderr.Trim()})";
 		}
 		return logs;
 	}
 
 	// Stops the container started or reconnected by StartAsync. It is kept, with whatever was installed
 	// in it, for the next launch here to reconnect to; remove deletes it too (after /finish, when the
-	// worktree it served is gone).
+	// worktree it served is gone). A throwaway container is removed by name in one forced call, which
+	// kills the agent: a -p run keeps nothing for it to save.
 	public Task StopAsync(bool remove)
 	{
-		if (_containerId != null)
+		if (_throwaway)
+		{
+			RemoveThrowaway();
+		}
+		else if (_containerId != null)
 		{
 			string id = _containerId;
 			(int stopExit, _, string stopError) = ContainerCli.Run(new List<string> { "stop", "-t", "15", id });
@@ -616,6 +653,24 @@ public class LaunchDocker : ILauncher
 			}
 		}
 		return Task.CompletedTask;
+	}
+
+	// By name, so a container whose id the launch never read (cancelled mid-run) goes too. A failed removal is an
+	// error only when the container is still there: it fails too when the container already removed itself (--rm).
+	private void RemoveThrowaway()
+	{
+		if (_name.Length > 0)
+		{
+			(int removeExit, _, string removeError) = ContainerCli.Run(new List<string> { "rm", "--force", _name });
+			if (removeExit == 0)
+			{
+				_log.Verbose($"[docker] Container removed: {_name}");
+			}
+			else if (Inspect(new List<string> { _name }).Count > 0)
+			{
+				_log.Error($"[docker] Error removing container {_name}: {removeError.Trim()}");
+			}
+		}
 	}
 
 	public void Dispose()

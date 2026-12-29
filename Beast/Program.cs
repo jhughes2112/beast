@@ -184,7 +184,8 @@ public class Program
 				return 1;
 			}
 
-			List<LaunchDocker.AgentContainer> agents = LaunchDocker.ListAgents(AgentImage);
+			// A -p run makes a new session, so it needs only the container names its own must avoid (one CLI call).
+			List<LaunchDocker.AgentContainer> agents = unattended ? new List<LaunchDocker.AgentContainer>() : LaunchDocker.ListAgents(AgentImage);
 			(SessionRecord? chosen, string error)    = ResolveSession(cwd, worktreeArg, unattended, agents);
 			if (error.Length > 0)
 			{
@@ -199,8 +200,14 @@ public class Program
 			}
 
 			// The menu may have stopped or deleted containers; pair the session with its container as it is now.
-			agents = LaunchDocker.ListAgents(AgentImage);
-			LaunchDocker.AgentContainer? existing = ContainerOf(chosen, agents);
+			// A -p session was just made, so it has none.
+			LaunchDocker.AgentContainer? existing = null;
+			if (!unattended)
+			{
+				agents   = LaunchDocker.ListAgents(AgentImage);
+				existing = ContainerOf(chosen, agents);
+			}
+
 			if (existing != null && existing.Running)
 			{
 				display.RestoreTerminal();
@@ -210,7 +217,7 @@ public class Program
 			SessionStore.Touch(chosen);
 			session      = chosen;
 			agentName    = existing != null ? existing.Name : chosen.ContainerName;
-			agentContext = new LaunchDocker(AgentImage, log, chosen, existing);
+			agentContext = new LaunchDocker(AgentImage, log, chosen, existing, unattended);
 		}
 
 		int exitCode;
@@ -263,11 +270,11 @@ public class Program
 		}
 		else if (unattended)
 		{
-			(session, error) = BareSession(cwd, null, "-p", agents);
+			(session, error) = BareSession(cwd, null, "-p", LaunchDocker.ContainerNames());
 		}
 		else if (string.Equals(nameArg, "none", StringComparison.OrdinalIgnoreCase))
 		{
-			(session, error) = BareSession(cwd, SessionStore.FindBare(sessions, cwd), string.Empty, agents);
+			(session, error) = BareSession(cwd, SessionStore.FindBare(sessions, cwd), string.Empty, ContainerNames(agents));
 		}
 		else if (!string.IsNullOrWhiteSpace(nameArg))
 		{
@@ -289,7 +296,7 @@ public class Program
 				if (result.IsNew && result.CreateRow == BareChoice)
 				{
 					string name      = SessionStore.SanitizeWorktreeName(result.Value);
-					(session, error) = BareSession(cwd, SessionStore.FindBareNamed(sessions, cwd, name), name, agents);
+					(session, error) = BareSession(cwd, SessionStore.FindBareNamed(sessions, cwd, name), name, ContainerNames(agents));
 				}
 				else if (result.IsNew)
 				{
@@ -316,7 +323,7 @@ public class Program
 	}
 
 	// The bare session found, or a new one of that name when none was (refused for a folder that must not be handed over).
-	private static (SessionRecord? Session, string Error) BareSession(string folder, SessionRecord? found, string name, List<LaunchDocker.AgentContainer> agents)
+	private static (SessionRecord? Session, string Error) BareSession(string folder, SessionRecord? found, string name, HashSet<string> takenContainerNames)
 	{
 		SessionRecord? session = found;
 		string         error   = string.Empty;
@@ -325,7 +332,7 @@ public class Program
 			error = UnsafeWorkspaceReason(folder);
 			if (error.Length == 0)
 			{
-				session = SessionStore.Create(folder, string.Empty, ContainerNames(agents), name);
+				session = SessionStore.Create(folder, string.Empty, takenContainerNames, name);
 			}
 		}
 		return (session, error);
