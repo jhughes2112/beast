@@ -91,6 +91,10 @@ public class BeastApp : IAsyncDisposable
 	private CancellationTokenSource? _cts;
 	private ITransportClient?        _wsClient;
 
+	// The agent's totals over every conversation (RunTotals), as last reported in a Stats frame.
+	public long RunToolCalls    { get; private set; }
+	public long RunOutputTokens { get; private set; }
+
 	// Runs the agent's host_command on this machine once HallMonitor has let it through.
 	private HostCommandRunner? _hostRunner;
 
@@ -287,6 +291,12 @@ public class BeastApp : IAsyncDisposable
 		{
 			await _wsClient!.SendAsync(sessionId + "|" + msg, _cts!.Token);
 		}
+	}
+
+	// The --stats line. A benchmark runner parses it, so the tag and the field names are fixed.
+	public static string StatsLine(long toolCalls, long outputTokens, TimeSpan elapsed)
+	{
+		return FormattableString.Invariant($"[stats] {{\"tool_calls\": {toolCalls}, \"output_tokens\": {outputTokens}, \"seconds\": {elapsed.TotalSeconds:F1}}}");
 	}
 
 	public async Task<int> Run()
@@ -701,6 +711,10 @@ state.StatsContextTokens, state.StatsCachedTokens);
 					int     contextTokens = root.TryGetProperty("contextTokens",     out System.Text.Json.JsonElement ct) ? ct.GetInt32() : 0;
 					int     cachedTokens  = root.TryGetProperty("cachedTokens",     out System.Text.Json.JsonElement ct2) ? ct2.GetInt32() : 0;
 					long    workedMs      = root.TryGetProperty("workedMs",          out System.Text.Json.JsonElement wm) ? wm.GetInt64() : 0;
+
+					// Sessions report concurrently, so an older total can arrive after a newer one.
+					RunToolCalls    = Math.Max(   RunToolCalls,    root.TryGetProperty("runToolCalls", out System.Text.Json.JsonElement rt) ? rt.GetInt64() : 0);
+					RunOutputTokens = Math.Max(RunOutputTokens, root.TryGetProperty("runOutputTokens", out System.Text.Json.JsonElement ro) ? ro.GetInt64() : 0);
 
 					// Stats are session-scoped: store them on the session they belong to so switching
 					// sessions in the F10 overlay shows that session's own model/role/token counts.

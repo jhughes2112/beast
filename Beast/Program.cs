@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -13,6 +14,8 @@ public class Program
 
 	public static async Task<int> Main(string[] args)
 	{
+		long started = Stopwatch.GetTimestamp();
+
 		// Beast is an app, not a shell job: Ctrl+Z never suspends it on macOS/Linux, where a stopped beast
 		// would leave its agent waiting and its terminal modes half set. Windows has no such signal.
 		if (!OperatingSystem.IsWindows())
@@ -67,6 +70,9 @@ public class Program
 		bool unattended = prompt != null;
 		bool verbose    = unattended && switches.Contains("/verbose");
 
+		// --stats ends a successful unattended run with one line of totals on stderr.
+		bool stats = unattended && switches.Contains("/stats");
+
 		// --worktree <name> selects (or creates) the worktree without showing the menu. Beast-only.
 		string? worktreeArg = null;
 		foreach (string sw in switches)
@@ -103,7 +109,7 @@ public class Program
 		List<string> agentSwitches = new List<string>();
 		foreach (string sw in switches)
 		{
-			bool beastOnly = sw == "/help" || sw == "/h" || sw == "/verbose" || sw == "/debug"
+			bool beastOnly = sw == "/help" || sw == "/h" || sw == "/verbose" || sw == "/stats" || sw == "/debug"
 				|| sw == "/worktree" || sw.StartsWith("/worktree ", StringComparison.Ordinal)
 				|| sw == "/model" || sw.StartsWith("/model ", StringComparison.Ordinal);
 			if (!beastOnly)
@@ -220,10 +226,14 @@ public class Program
 			agentContext = new LaunchDocker(AgentImage, log, chosen, existing, unattended);
 		}
 
-		int exitCode;
+		int  exitCode;
+		long toolCalls;
+		long outputTokens;
 		await using (BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, forcedModel, unattended))
 		{
-			exitCode = await app.Run();
+			exitCode     = await app.Run();
+			toolCalls    = app.RunToolCalls;
+			outputTokens = app.RunOutputTokens;
 		}
 
 		// An unattended run's session was made for it alone: once the app has shut its agent down and removed the
@@ -235,6 +245,11 @@ public class Program
 			{
 				log.Error($"Could not remove the -p session's folder {session.Dir}: {error}");
 			}
+		}
+
+		if (stats && exitCode == 0)
+		{
+			Console.Error.WriteLine(BeastApp.StatsLine(toolCalls, outputTokens, Stopwatch.GetElapsedTime(started)));
 		}
 
 		return exitCode;
@@ -667,6 +682,8 @@ public class Program
 		Console.WriteLine("  --test            Run Beast transport tests locally");
 		Console.WriteLine("  --debug           Connect to an agent already running on port 13131 (for VS debugging).");
 		Console.WriteLine("  --verbose         With -p: report every conversation's messages on stderr as they arrive");
+		Console.WriteLine("  --stats           With -p: when the exit code is 0, end stderr with one line of totals over every conversation, subagents");
+		Console.WriteLine("                    included: [stats] {\"tool_calls\": 12, \"output_tokens\": 3456, \"seconds\": 78.9}");
 		Console.WriteLine("  --help            Show this help");
 	}
 

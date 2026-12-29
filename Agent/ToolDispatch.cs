@@ -70,6 +70,7 @@ public static class ToolDispatch
 	{
 		ToolClock clock   = new ToolClock();
 		ToolClock.Current = clock;
+		RunTotals.AddToolCall();
 		try
 		{
 			return await ExecuteToolAsync(toolCall, toolLookup, session.Id, maxOutputTokens, transport, ct);

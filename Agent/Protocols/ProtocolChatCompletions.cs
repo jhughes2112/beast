@@ -471,6 +471,7 @@ public class ProtocolChatCompletions
 						if (ShouldAdaptToolChoice(streamResult, forcedToolName, tools))
 						{
 							_toolChoiceMode = 1;
+							RunTotals.AddOutputTokens(streamResult.Payload!.Billed.CompletionTokens);
 							bundle.Transport?.Status("Forced tool call not honored; retrying with tool_choice=required");
 							logger.Note("Forced tool call not honored; retrying with tool_choice=required");
 							continue;
@@ -478,6 +479,7 @@ public class ProtocolChatCompletions
 						if (IsEmptyTurn(streamResult) && emptyRetries < kMaxEmptyRetries)
 						{
 							emptyRetries++;
+							RunTotals.AddOutputTokens(streamResult.Payload!.Billed.CompletionTokens);
 							bundle.Transport?.Status($"Empty response, retrying ({emptyRetries}/{kMaxEmptyRetries})");
 							// The turn produced no text and no tool call — usually reasoning only. The
 							// user sees that thinking on screen, so the log has to show the discard too.
@@ -564,12 +566,14 @@ public class ProtocolChatCompletions
 					if (ShouldAdaptToolChoice(success, forcedToolName, tools))
 					{
 						_toolChoiceMode = 1;
+						RunTotals.AddOutputTokens(usage.CompletionTokens);
 						bundle.Transport?.Status("Forced tool call not honored; retrying with tool_choice=required");
 						continue;
 					}
 					if (IsEmptyTurn(success) && emptyRetries < kMaxEmptyRetries)
 					{
 						emptyRetries++;
+						RunTotals.AddOutputTokens(usage.CompletionTokens);
 						bundle.Transport?.Status($"Empty response, retrying ({emptyRetries}/{kMaxEmptyRetries})");
 						continue;
 					}
@@ -1158,6 +1162,7 @@ httpResponse);
 		int                     livePromptTokens     = 0;
 		int                     liveCachedTokens     = 0;
 		int                     liveCompletionTokens = 0;
+		bool                    streamFinished       = false;
 
 		try
 		{
@@ -1344,6 +1349,8 @@ httpResponse);
 					}
 				}
 			}
+
+			streamFinished = true;
 		}
 		catch (OperationCanceledException)
 		{
@@ -1366,6 +1373,12 @@ httpResponse);
 			if (openStreamTag != null)
 			{
 				bundle.Transport?.OnStreamEnd(openStreamTag);
+			}
+
+			// A stream that failed or was cancelled returns no payload, so what the server said it had decoded is counted here.
+			if (!streamFinished)
+			{
+				RunTotals.AddOutputTokens(liveCompletionTokens);
 			}
 		}
 

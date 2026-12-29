@@ -926,6 +926,7 @@ public class ProtocolResponses
 					else if (eventType == "response.failed" || eventType == "error")
 					{
 						streamError = eventNode["response"]?["error"] ?? eventNode["error"] ?? eventNode;
+						RunTotals.AddOutputTokens(eventNode["response"]?["usage"]?["output_tokens"]?.GetValue<int?>() ?? 0);
 						break;
 					}
 				}
@@ -1060,6 +1061,7 @@ public class ProtocolResponses
 		if (output == null || output.Count == 0)
 		{
 			string? errMsg = responseRoot["error"]?["message"]?.GetValue<string>();
+			RunTotals.AddOutputTokens(ExtractUsage(responseRoot, model).usage.CompletionTokens);
 			return ProtocolResult.Transient(errMsg ?? "Empty response from Responses API", null);
 		}
 

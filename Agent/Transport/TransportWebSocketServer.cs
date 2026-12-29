@@ -189,7 +189,9 @@ public class TransportWebSocketServer : ITransportServer, IAsyncDisposable
 			["maxContext"]       = maxContext,
 			["contextTokens"]    = contextTokens,
 			["cachedTokens"]     = cachedTokens,
-			["workedMs"]         = workedMs
+			["workedMs"]         = workedMs,
+			["runToolCalls"]     = RunTotals.ToolCalls,
+			["runOutputTokens"]  = RunTotals.OutputTokens
 		}.ToJsonString());
 	}
 

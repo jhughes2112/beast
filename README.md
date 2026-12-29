@@ -192,6 +192,14 @@ beast --worktree none /p "Summarize the architecture"
 
 `--worktree` skips the session menu and opens or creates the specific worktree session. `none` means use this folder's most recently used bare session, which is also what a non-interactive run without `--worktree` does. Dash and slash are interchangeable on the command line.  For passing in prompts, `-p` must come last because anything after it is passed in as the prompt for convenience.
 
+For benchmarks, `beast --stats -p "..."` ends stderr with one line when the exit code is 0, and writes no such line otherwise:
+
+```
+[stats] {"tool_calls": 1234, "output_tokens": 4567890, "seconds": 7380.4}
+```
+
+The totals cover every conversation, subagents included. Output tokens are the counts the providers report, including replies Beast discarded and retried. Seconds run from Beast's start to its exit.
+
 ---
 
 ## Repeatable runs

@@ -383,6 +383,9 @@ public class Session
 		if (Interlocked.Decrement(ref _busyCount) == 0)
 		{
 			ReportPlayState();
+
+			// Ahead of the Idle, which can end a beast -p run: the client then holds the final RunTotals.
+			SendStats();
 			_transport.Idle(_data.Id, _isSubagent);
 		}
 		ReportActivity();

@@ -79,6 +79,19 @@ public static class TransportTests
 		TestAgentTransportProcessing(ctx);
 		TestStreamSurvivesSessionSwitch(ctx);
 		TestBusyLabelIsSteady(ctx);
+		TestRunStats(ctx);
+	}
+
+	// The agent's totals are kept from any session's Stats frame, never going back, and print in the form a runner parses.
+	private static void TestRunStats(TestContext ctx)
+	{
+		BeastApp app = new BeastApp(new LaunchDebug(), new List<string>(), new NullDisplay(), new ClientLog(false), "beast_test", null, "");
+		ProcessFrame(app, FrameType.Stats, "A_1", "{\"runToolCalls\":7,\"runOutputTokens\":5000000000}");
+		ProcessFrame(app, FrameType.Stats, "A",   "{\"runToolCalls\":6,\"runOutputTokens\":4000000000}");
+		ctx.AssertEqual(7L, app.RunToolCalls, "RunStats: an older tool call total does not replace a newer one");
+		ctx.AssertEqual(5000000000L, app.RunOutputTokens, "RunStats: nor an older token total");
+		ctx.AssertEqual("[stats] {\"tool_calls\": 1234, \"output_tokens\": 4567890, \"seconds\": 7380.4}",
+			BeastApp.StatsLine(1234, 4567890, TimeSpan.FromSeconds(7380.4)), "RunStats: the line's exact form");
 	}
 
 	// The busy label's animation and timer run from the start tick it is given, so a turn that only changes

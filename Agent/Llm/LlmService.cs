@@ -382,6 +382,7 @@ public class LlmService
 					if (result.Outcome == ProtocolCallOutcome.Success)
 					{
 						conversation.RecordCost(result.Payload!.Cost);
+						RunTotals.AddOutputTokens(result.Payload.Billed.CompletionTokens);
 						conversation.QueryLog.WriteUsage(_model, result.Payload.Usage, result.Payload.Billed, result.Payload.Cost, conversation.TotalCost);
 
 						// A response cut off by the output limit is unfinished work: a half-written tool call

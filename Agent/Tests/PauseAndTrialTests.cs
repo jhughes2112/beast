@@ -43,6 +43,7 @@ public static class PauseAndTrialTests
 			await TestToolListIsSteadyAsync(ctx, cts.Token);
 			await TestSummarizerCallAsync(ctx, server, cts.Token);
 			await TestMailboxAsync(ctx, server, cts.Token);
+			await TestRunTotalsAsync(ctx, server, cts.Token);
 			await TestTasksAsync(ctx, server, cts.Token);
 		}
 		finally
@@ -963,6 +964,41 @@ public static class PauseAndTrialTests
 		// A restart fails a task that did not come back.
 		Reflect.Instance(orchestrator, "ResumeMailboxes", new Type[0], new object[0]);
 		ctx.Assert(await WaitForAsync(() => parent.HasUserText(Session.TaskNotice("Still going")), ct), "Restart: a task that is gone is reported failed");
+		lifetime.Cancel();
+	}
+
+	// RunTotals over a delegate the real orchestrator runs against the fake provider.
+	private static async Task TestRunTotalsAsync(TestContext ctx, FakeProvider server, CancellationToken ct)
+	{
+		server.Reset();
+		ModelConfig                  config   = new ModelConfig { Id = kModelId, Name = "Fake Pausable", ContextWindow = 200000, MaxOutputTokens = 4096 };
+		LlmModel                     model    = new LlmModel(kModelId, server.ChatEndpoint, "fake-key", new List<JsonObject>(), new List<JsonObject>(), config);
+		LlmRegistry                  registry = new LlmRegistry();
+		Dictionary<string, LlmModel> models   = new Dictionary<string, LlmModel>(StringComparer.OrdinalIgnoreCase);
+		models[kModelId]                      = model;
+		registry.RestoreModels(models);
+
+		RoleService roles        = new RoleService(Environment.CurrentDirectory);
+		roles.Roles["Developer"] = roles.Roles["Developer"].WithModels(new List<string> { kModelId });
+
+		using CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+		TestCaptureTransport transport         = new TestCaptureTransport();
+		AgentOrchestrator    orchestrator      = new AgentOrchestrator(registry, roles, new SettingsService(), transport, lifetime, true);
+		Session              parent            = NewSession(Guid.NewGuid().ToString("N"), transport);
+		orchestrator.RegisterSession(parent);
+
+		// The fake reports 10 output tokens a reply. The size count is not a reply. The empty turn and the call with no folder are discarded.
+		long tokens = RunTotals.OutputTokens;
+		long calls  = RunTotals.ToolCalls;
+		server.Enqueue(FakeReply.Say("counted"));
+		server.Enqueue(FakeReply.Turn("only thinking", string.Empty, new List<(string Id, string Name, string Args)>()));
+		server.Enqueue(FakeReply.Call("t0", "ls", "{}"));
+		server.Enqueue(FakeReply.Turn(string.Empty, string.Empty, new List<(string Id, string Name, string Args)> { ("t1", "ls", "{\"folder\":\".\"}"), ("t2", "no_such_tool", "{}") }));
+		server.Enqueue(FakeReply.Call("t3", "task_complete", "{\"results_of_review_work\":\"all done\",\"summary\":\"Done.\",\"success\":true}"));
+		orchestrator.StartDelegate(parent, "Developer", "totals", "Look around.", 0);
+		ctx.Assert(await WaitForAsync(() => parent.Mailbox != null && parent.Mailbox.Delivered, ct), "RunTotals: the delegate reports");
+		ctx.AssertEqual(40L, RunTotals.OutputTokens - tokens, "RunTotals: a delegate's output counts, discarded replies included");
+		ctx.AssertEqual( 3L,     RunTotals.ToolCalls - calls, "RunTotals: every call that ran counts, the failed one and the terminator included");
 		lifetime.Cancel();
 	}
 

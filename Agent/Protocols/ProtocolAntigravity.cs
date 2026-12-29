@@ -524,7 +524,8 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 							lock (_lock)
 							{
 								int cached = ReadInt(usage, "cachedReadTokens");
-								_unbilled  = new TokenUsageInfo
+								RunTotals.AddOutputTokens(ReadInt(usage, "outputTokens"));
+								_unbilled = new TokenUsageInfo
 								{
 									PromptTokens     = _unbilled.PromptTokens + ReadInt(usage, "inputTokens") + cached,
 									CompletionTokens = _unbilled.CompletionTokens + ReadInt(usage, "outputTokens"),
@@ -1063,7 +1064,10 @@ public sealed class ProtocolAntigravity : IMcpToolHost
 		TokenUsageInfo billed;
 		lock (_lock)
 		{
-			billed    = new TokenUsageInfo { PromptTokens = prompt + _unbilled.PromptTokens, CompletionTokens = output + _unbilled.CompletionTokens, CachedTokens = cached + _unbilled.CachedTokens };
+			billed = new TokenUsageInfo { PromptTokens = prompt + _unbilled.PromptTokens, CompletionTokens = output + _unbilled.CompletionTokens, CachedTokens = cached + _unbilled.CachedTokens };
+
+			// RunTotals counted the cancelled prompts as they ended, and counts everything billed here.
+			RunTotals.AddOutputTokens(-_unbilled.CompletionTokens);
 			_unbilled = new TokenUsageInfo { PromptTokens = 0, CompletionTokens = 0, CachedTokens = 0 };
 		}
 		return billed;
