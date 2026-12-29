@@ -651,6 +651,27 @@ public class Session
 		}
 	}
 
+	// The names of the subagents still working for this session: the delegate in the mailbox, then each task still out.
+	public List<string> RunningSubagents()
+	{
+		List<string> running = new List<string>();
+		Mailbox?     mailbox = Mailbox;
+		if (mailbox != null && !mailbox.Delivered)
+		{
+			running.Add(mailbox.Name);
+		}
+
+		foreach (Mailbox task in Tasks)
+		{
+			if (!task.Delivered)
+			{
+				running.Add(task.Name);
+			}
+		}
+
+		return running;
+	}
+
 	public void OpenMailbox(string childId, string name)
 	{
 		lock (_mailboxLock)

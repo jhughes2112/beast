@@ -490,7 +490,7 @@ public class SessionHandler
 				// effect before the next LLM call rather than waiting for the turn to end.
 				await DrainInput(roleService, registry, transport, ct);
 
-				turnComplete = TurnComplete(role, windDown, hasToolCalls);
+				turnComplete = TurnComplete(role, windDown, hasToolCalls, result.Payload!);
 
 				// The round's spend (its own completion, tool fees, children's rollups) reaches every
 				// ancestor now, not whenever this session next happens to reply or exit.
@@ -548,7 +548,7 @@ public class SessionHandler
 
 	// Decides whether the turn cluster is finished after a successful assistant round. One policy
 	// for every session; terminator behaviour engages only while the session owes a reply.
-	private bool TurnComplete(Role role, bool windDown, bool hasToolCalls)
+	private bool TurnComplete(Role role, bool windDown, bool hasToolCalls, ProtocolCallPayload payload)
 	{
 		bool complete;
 		if (_terminatorCalled)
@@ -567,6 +567,14 @@ public class SessionHandler
 		else if (_activeSession.HasPending)
 		{
 			// New input arrived mid-round; end the cluster so the boundary drain applies it in order.
+			complete = true;
+		}
+		else if (hasToolCalls && _activeSession.RunningSubagents().Count > 0 && OnlyRefusedWaitCalls(payload))
+		{
+			// The model asks to wait in the only way it knows: a refused stop_work or collect_report. Its subagents'
+			// reports wake it, so ending the turn here gives it the wait it asked for. Feeding back the refusal instead
+			// let one orchestrator call stop_work 598 times while its Developer worked.
+			_activeSession.QueryLog.Note($"[mailbox] turn ended to wait on {string.Join(", ", _activeSession.RunningSubagents())}: the round made only refused wait calls");
 			complete = true;
 		}
 		else if (hasToolCalls)
@@ -608,6 +616,30 @@ public class SessionHandler
 			complete = true;
 		}
 		return complete;
+	}
+
+	// True when every call of the round is a stop_work or collect_report that was refused, so the round did nothing
+	// but ask to wait.
+	private static bool OnlyRefusedWaitCalls(ProtocolCallPayload payload)
+	{
+		bool onlyWait = payload.ToolCalls.Count > 0;
+		foreach (SemanticToolCall call in payload.ToolCalls)
+		{
+			if (call.Name != "stop_work" && call.Name != "collect_report")
+			{
+				onlyWait = false;
+			}
+		}
+
+		foreach (ToolResult toolResult in payload.ToolResults)
+		{
+			if (toolResult.ExitCode == 0)
+			{
+				onlyWait = false;
+			}
+		}
+
+		return onlyWait;
 	}
 
 	// True when the conversation already ends on user text (e.g. steering committed by the drain),

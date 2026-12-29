@@ -439,6 +439,13 @@ public static class ToolFactory
 				},
 				Handler = (args, toolCallId, ct, transport, sessionId, maxOutputTokens) =>
 				{
+					// The loop cannot end with work still out: its report would land after the summary that claims to cover it.
+					List<string> running = session != null ? session.RunningSubagents() : new List<string>();
+					if (running.Count > 0)
+					{
+						return Task.FromResult(new ToolResult(toolCallId, string.Empty, $"Error: stop_work cannot end the work loop while these subagents are still working: {string.Join(", ", running)}. Do not call stop_work again yet. End your turn with a plain-text reply and no tool calls: you will be told when each report is ready.", 1, 0));
+					}
+
 					if (session != null && !session.WorkInProgress)
 					{
 						return Task.FromResult(new ToolResult(toolCallId, string.Empty, "Error: no work loop is running, so there is nothing for stop_work to end; it ends a loop started with assign_work. Reply in plain text instead.", 1, 0));

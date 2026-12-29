@@ -56,6 +56,7 @@ public static class ToolSandboxTests
 			ctx.Log($"    lockdown: {lockdown}");
 
 			await RunScriptAsync(ctx, server, root, cts.Token);
+			await KilledToolsAsync(ctx, server, cts.Token);
 			await FetchFoldersAsync(ctx, cts.Token);
 			await FetchLiveAsync(ctx, cts.Token);
 		}
@@ -913,6 +914,87 @@ public static class ToolSandboxTests
 			}
 		}
 		return result;
+	}
+
+	// A bash call past its timeout, through the production tools: the model's next request carries the timeout as the
+	// tool's result, with the output that came before it, and every process still under the command dies with it. That
+	// includes nohup, setsid and a child that ignores SIGTERM. A double fork leaves the command's tree, so it outlives the
+	// timeout, is named to the model after the next command, and dies when the session's work ends. A background job past
+	// its limit is reported in a notice to the session that started it, and dies the same way.
+	private static async Task KilledToolsAsync(TestContext ctx, FakeProvider server, CancellationToken ct)
+	{
+		Rig    rig        = Build(server);
+		string id         = rig.Session.Id;
+		bool   namespaced = await SessionProcesses.EnterAsync(id, ct) > 0;
+		string command    = string.Join("\n",
+			"echo begin",
+			"sleep 410 &",
+			"nohup sleep 411 > /dev/null 2>&1 &",
+			"setsid sleep 412 > /dev/null 2>&1 &",
+			"bash -c \"trap '' TERM HUP INT; sleep 413\" &",
+			"( sleep 414 > /dev/null 2>&1 & )",
+			"sleep 415");
+		JsonObject background = new JsonObject
+		{
+			["command"]           = "echo bg-begin; sleep 420 & bash -c \"trap '' TERM HUP INT; sleep 421\"",
+			["timeout_seconds"]   = 2,
+			["run_in_background"] = true
+		};
+		server.Enqueue(FakeReply.Call("k1", "bash", Args(("command", command), ("timeout_seconds", "2"))));
+		server.Enqueue(FakeReply.Call("k2", "bash", Args(("command", "echo after"))));
+		server.Enqueue(FakeReply.Call("k3", "bash", background.ToJsonString()));
+		server.Enqueue(FakeReply.Say("done"));
+		rig.Session.Bundle.OnUserMessage("run the slow commands");
+
+		try
+		{
+			System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+			await StepAsync(rig, ct);
+			double seconds = clock.Elapsed.TotalSeconds;
+			ToolResult attached = await ShellTools.AgentBashAsync("k1-ps", "pgrep -af 'sleep 41[0-35]' || echo none", null, ct);
+			ToolResult escaped  = await ShellTools.AgentBashAsync("k1-ps2", "pgrep -f 'sleep 41[4]' > /dev/null && echo alive || echo gone", null, ct);
+
+			ProtocolResult last = ProtocolResult.Failed("not run");
+			for (int i = 0; i < 4 && last.Payload?.AssistantText != "done"; i++)
+			{
+				last = await StepAsync(rig, ct);
+			}
+			ctx.AssertEqual("done", last.Payload?.AssistantText ?? last.ErrorMessage ?? string.Empty, "Killed: the scripted session runs to the end");
+
+			Dictionary<string, string> results = Results(rig.Session);
+			string timedOut = Get(results, "k1");
+			ctx.Assert(timedOut.Contains("Error: Command timed out after 2 seconds.", StringComparison.Ordinal) && timedOut.Contains("begin", StringComparison.Ordinal),
+				$"Killed: the tool result says the command timed out and keeps the output before it — {timedOut}");
+			ctx.Assert(seconds < 10, $"Killed: the call returns soon after its timeout, not when its children end ({seconds:F1} s)");
+
+			List<FakeRequest> requests = server.Requests();
+			string            next     = requests.Count > 1 ? requests[1].Body.ToJsonString() : string.Empty;
+			ctx.Assert(next.Contains("Command timed out after 2 seconds.", StringComparison.Ordinal), "Killed: the model's next request carries the timeout as the tool's result");
+
+			ctx.AssertEqual("none", attached.StdOut.Trim(), "Killed: everything under the command dies at the timeout: plain &, nohup, setsid, and a child ignoring SIGTERM");
+			ctx.AssertEqual("alive", escaped.StdOut.Trim(), "Killed: a double-forked process has left the command's tree and outlives the timeout");
+			if (namespaced)
+			{
+				ctx.AssertContains(Get(results, "k2"), "[Still running: left behind by earlier commands: sleep.", "Killed: the next command names the survivor to the model");
+			}
+
+			string notice = await NextNoticeAsync(rig.Session, TimeSpan.FromSeconds(15), ct);
+			ctx.Assert(notice.Contains("[Beast: background job 1 was still running at its 2 second limit and was stopped.", StringComparison.Ordinal) && notice.Contains("bg-begin", StringComparison.Ordinal),
+				$"Killed: a background job past its limit is reported to the session that started it, with its output — {notice}");
+			ToolResult job = await ShellTools.AgentBashAsync("k3-ps", "pgrep -af 'sleep 42[01]' || echo none", null, ct);
+			ctx.AssertEqual("none", job.StdOut.Trim(), "Killed: and the job dies with every child, one ignoring SIGTERM too");
+
+			SessionProcesses.End(id);
+			ToolResult ended = await ShellTools.AgentBashAsync("k4-ps", "pgrep -f 'sleep 41[4]' > /dev/null && echo alive || echo gone", null, ct);
+			ctx.AssertEqual(namespaced ? "gone" : "alive", ended.StdOut.Trim(), namespaced
+				? "Killed: ending the session's work kills the double-forked survivor"
+				: "Killed: with no namespace, a double-forked survivor outlives the session's work");
+		}
+		finally
+		{
+			SessionProcesses.End(id);
+			await ShellTools.AgentBashAsync("k-cleanup", "pkill -f 'sleep 4[12][0-9]'; true", null, ct);
+		}
 	}
 
 	private static string Args(params (string Name, string Value)[] args)

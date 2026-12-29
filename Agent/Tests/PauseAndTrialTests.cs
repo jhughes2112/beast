@@ -750,6 +750,26 @@ public static class PauseAndTrialTests
 		ToolResult noLoop = await Find(idle, "stop_work").Handler(new JsonObject { ["summary"] = "done" }, "s1", ct, transport, root.Id, 100);
 		ctx.Assert(noLoop.ExitCode != 0 && noLoop.StdErr.Contains("no work loop is running", StringComparison.Ordinal), $"SteadyTools: stop_work with no loop running says so ({noLoop.StdErr})");
 
+		// stop_work refuses while subagents work, loop or no loop, and lists them. A round of nothing but refused wait
+		// calls ends the turn, so the report wakes the orchestrator instead of the model calling again.
+		root.OpenMailbox("d_1", "Developer final_integration");
+		root.OpenTask("t_1", "Task bench_sweep");
+		root.BeginWork();
+		ToolResult stillWorking = await Find(idle, "stop_work").Handler(new JsonObject { ["summary"] = "done" }, "s2", ct, transport, root.Id, 100);
+		ctx.Assert(stillWorking.ExitCode != 0 && stillWorking.StdErr.Contains("still working: Developer final_integration, Task bench_sweep.", StringComparison.Ordinal), $"WaitCalls: stop_work lists every subagent still working ({stillWorking.StdErr})");
+		ctx.Assert(root.WorkInProgress, "WaitCalls: and the refused stop_work leaves the loop running");
+		root.EndWork();
+		root.FillTask("t_1", true, "swept", 2);
+		root.TakeTasks();
+		Type[]              turnTypes   = new Type[] { typeof(Role), typeof(bool), typeof(bool), typeof(ProtocolCallPayload) };
+		ProtocolCallPayload refusedWait = WaitRound("stop_work", stillWorking);
+		ProtocolCallPayload realWork    = WaitRound("ls", new ToolResult("s3", "a.txt", string.Empty, 0, 1));
+		ctx.Assert((bool)Reflect.Instance(rootLoop, "TurnComplete", turnTypes, new object[] { lead, false, true, refusedWait })!, "WaitCalls: a round of only refused wait calls ends the turn while the delegate works");
+		ctx.Assert(!(bool)Reflect.Instance(rootLoop, "TurnComplete", turnTypes, new object[] { lead, false, true, realWork })!, "WaitCalls: a round with real work goes on");
+		root.FillMailbox("d_1", true, "report", 3);
+		ctx.Assert(!(bool)Reflect.Instance(rootLoop, "TurnComplete", turnTypes, new object[] { lead, false, true, refusedWait })!, "WaitCalls: once the report is in, the round goes on so the model can collect it");
+		root.TakeMail();
+
 		// A Developer subagent keeps every tool through its wind-down and after it has reported.
 		Role           developer = roles.GetRole("Developer")!;
 		BeastSession   data      = new BeastSession(Guid.NewGuid().ToString("N"), "dev", kModelId, "Developer", "task_complete", new List<CanonicalMessage>(), null, 0m, 0, 0, 0, true);
@@ -995,6 +1015,13 @@ public static class PauseAndTrialTests
 			names.Add(tool.Definition.Function.Name);
 		}
 		return string.Join(",", names);
+	}
+
+	// One round of one tool call and its result.
+	private static ProtocolCallPayload WaitRound(string toolName, ToolResult result)
+	{
+		List<SemanticToolCall> calls = new List<SemanticToolCall> { new SemanticToolCall { Id = result.Id, Name = toolName, ArgumentsJson = "{}" } };
+		return new ProtocolCallPayload(string.Empty, string.Empty, calls, new List<ToolResult> { result }, "tool_calls", new TokenUsageInfo(), 0m);
 	}
 
 	private static Tool Find(Tool[] tools, string name)
