@@ -17,6 +17,7 @@ public static class ModelSettingsTests
 		TestRoleFieldsRoundTrip(ctx);
 		TestWithoutReasoningKeepsTimeout(ctx);
 		TestSessionRoleOrder(ctx);
+		TestCorrectEfforts(ctx);
 	}
 
 	// /role sets a role's model order for its own session only: kept in that session's state folder, so a
@@ -48,7 +49,7 @@ public static class ModelSettingsTests
 
 			List<string> reversed = new List<string>(global);
 			reversed.Reverse();
-			ctx.Assert(                       first.SaveRoleModelOrder("Developer", reversed), "SessionOrder: a /role order is saved");
+			ctx.Assert(first.SaveRoleModelOrder("Developer", reversed), "SessionOrder: a /role order is saved");
 			ctx.Assert(System.IO.File.Exists(System.IO.Path.Combine(mine, "role-order.json")), "SessionOrder: in the session's own state folder");
 
 			RoleService restarted = new RoleService(Environment.CurrentDirectory);
@@ -73,6 +74,52 @@ public static class ModelSettingsTests
 		}
 	}
 
+	// A saved effort the endpoint does not list is rewritten in settings.json as the one in force. Nothing else is
+	// touched: a word it lists, a blank, "none", a model whose endpoint lists nothing, another endpoint's model.
+	private static void TestCorrectEfforts(TestContext ctx)
+	{
+		string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"beast-efforts-{Guid.NewGuid():N}.json");
+		try
+		{
+			SettingsService settings = new SettingsService();
+			Reflect.SetField(settings, "_homeDirSettingsPath", path);
+			System.IO.File.WriteAllText(path, """
+				{"auto":[
+				  {"baseUrl":"http://a/v1","models":[
+				    {"id":"wrong","reasoningEffort":"medium"},{"id":"right","reasoningEffort":"low"},{"id":"blank","reasoningEffort":""},
+				    {"id":"off","reasoningEffort":"none"},{"id":"unlisted","reasoningEffort":"xhigh"}]},
+				  {"baseUrl":"http://b/v1","models":[{"id":"wrong","reasoningEffort":"medium"}]}]}
+				""");
+			settings.LoadSettings();
+
+			List<DiscoveredModel> catalog = new List<DiscoveredModel>();
+			foreach (string id in new string[] { "wrong", "right", "blank", "off" })
+			{
+				catalog.Add(new DiscoveredModel { Id = id, Efforts = new List<string> { "low", "high", "xhigh" }, EffortsListed = true });
+			}
+			catalog.Add(new DiscoveredModel { Id = "unlisted", Efforts = ReasoningEffort.StandardWords(), EffortsListed = false });
+
+			settings.CorrectEfforts("http://a/v1", catalog);
+			settings.LoadSettings();
+
+			List<string> saved = new List<string>();
+			foreach (AutoModelConfig model in settings.Settings.Auto[0].Models)
+			{
+				saved.Add($"{model.Id}={model.ReasoningEffort}");
+			}
+			ctx.AssertEqual("wrong=high,right=low,blank=,off=none,unlisted=xhigh", string.Join(",", saved), "CorrectEfforts: only a word the endpoint does not list is rewritten");
+			ctx.AssertEqual("medium", settings.Settings.Auto[1].Models[0].ReasoningEffort, "CorrectEfforts: another endpoint's model of the same id is left alone");
+
+			DateTime written = System.IO.File.GetLastWriteTimeUtc(path);
+			settings.CorrectEfforts("http://a/v1", catalog);
+			ctx.AssertEqual(written, System.IO.File.GetLastWriteTimeUtc(path), "CorrectEfforts: a file with nothing to correct is not rewritten");
+		}
+		finally
+		{
+			System.IO.File.Delete(path);
+		}
+	}
+
 	private static void TestAutoModelRoundTrip(TestContext ctx)
 	{
 		AutoModelConfig model = new AutoModelConfig
@@ -91,15 +138,15 @@ public static class ModelSettingsTests
 		string          json = JsonSerializer.Serialize(model, BeastJson.Persist.AutoModelConfig);
 		AutoModelConfig back = JsonSerializer.Deserialize(json, BeastJson.Config.AutoModelConfig)!;
 
-		ctx.AssertEqual( 900,    back.RequestTimeoutSeconds, "AutoModel: timeout round-trips");
-		ctx.AssertEqual(  0L,              back.Seed ?? -1L, "AutoModel: a seed of zero round-trips");
-		ctx.AssertEqual(  0m,       back.Temperature ?? -1m, "AutoModel: a temperature of zero round-trips");
-		ctx.AssertEqual(0.9m,              back.TopP ?? -1m, "AutoModel: top_p round-trips");
-		ctx.AssertEqual(  40,               back.TopK ?? -1, "AutoModel: top_k round-trips");
+		ctx.AssertEqual(900, back.RequestTimeoutSeconds, "AutoModel: timeout round-trips");
+		ctx.AssertEqual(0L, back.Seed ?? -1L, "AutoModel: a seed of zero round-trips");
+		ctx.AssertEqual(0m, back.Temperature ?? -1m, "AutoModel: a temperature of zero round-trips");
+		ctx.AssertEqual(0.9m, back.TopP ?? -1m, "AutoModel: top_p round-trips");
+		ctx.AssertEqual(40, back.TopK ?? -1, "AutoModel: top_k round-trips");
 		ctx.AssertEqual(1.1m, back.RepetitionPenalty ?? -1m, "AutoModel: repetition penalty round-trips");
-		ctx.AssertEqual(   1,       back.Extras?.Count ?? 0, "AutoModel: extras round-trip");
+		ctx.AssertEqual(1, back.Extras?.Count ?? 0, "AutoModel: extras round-trip");
 		ctx.AssertEqual("Anthropic", back.Extras![0]["provider"]!["order"]![0]!.GetValue<string>(), "AutoModel: extras keep their nesting");
-		ctx.AssertEqual("x",                back.Headers![0]["anthropic-beta"]!.GetValue<string>(), "AutoModel: headers round-trip");
+		ctx.AssertEqual("x", back.Headers![0]["anthropic-beta"]!.GetValue<string>(), "AutoModel: headers round-trip");
 	}
 
 	// An untouched model must not grow keys in the settings file.
@@ -124,8 +171,8 @@ public static class ModelSettingsTests
 		RoleService.RolesFile back = JsonSerializer.Deserialize(json, BeastJson.Config.RolesFile)!;
 		Role                  got  = back.Subagents[0];
 
-		ctx.AssertEqual( 7,             back.Version, "Roles: version round-trips");
-		ctx.AssertEqual(60,             got.MaxTurns, "Roles: max_turns round-trips");
+		ctx.AssertEqual(7, back.Version, "Roles: version round-trips");
+		ctx.AssertEqual(60, got.MaxTurns, "Roles: max_turns round-trips");
 		ctx.AssertEqual(30, got.TurnBudgets["small"], "Roles: turn_budgets round-trip");
 		ctx.Assert(got.NoReasoning, "Roles: no_reasoning round-trips");
 	}
@@ -136,10 +183,10 @@ public static class ModelSettingsTests
 		LlmModel    model  = new LlmModel("m", "http://localhost", string.Empty, new List<JsonObject>(), new List<JsonObject>(), config);
 		LlmModel    quiet  = model.WithoutReasoning();
 
-		ctx.AssertEqual("none",          quiet.Config.ReasoningEffort, "WithoutReasoning: thinking is off");
-		ctx.AssertEqual(   900,    quiet.Config.RequestTimeoutSeconds, "WithoutReasoning: the model's timeout is kept");
-		ctx.AssertEqual(    7L,              quiet.Config.Seed ?? -1L, "WithoutReasoning: the model's seed is kept");
-		ctx.AssertEqual(  0.2m,       quiet.Config.Temperature ?? -1m, "WithoutReasoning: the model's temperature is kept");
-		ctx.AssertEqual(  1.1m, quiet.Config.RepetitionPenalty ?? -1m, "WithoutReasoning: the model's repetition penalty is kept");
+		ctx.AssertEqual("none", quiet.Config.ReasoningEffort, "WithoutReasoning: thinking is off");
+		ctx.AssertEqual(900, quiet.Config.RequestTimeoutSeconds, "WithoutReasoning: the model's timeout is kept");
+		ctx.AssertEqual(7L, quiet.Config.Seed ?? -1L, "WithoutReasoning: the model's seed is kept");
+		ctx.AssertEqual(0.2m, quiet.Config.Temperature ?? -1m, "WithoutReasoning: the model's temperature is kept");
+		ctx.AssertEqual(1.1m, quiet.Config.RepetitionPenalty ?? -1m, "WithoutReasoning: the model's repetition penalty is kept");
 	}
 }

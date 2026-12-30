@@ -321,6 +321,7 @@ public class LlmRegistry
 				{
 					_catalogCache[provider.BaseUrl] = discovered;
 					SaveCatalog(provider.BaseUrl, discovered);
+					settings.CorrectEfforts(provider.BaseUrl, discovered);
 				}
 			}
 			else if (_catalogCache.TryGetValue(provider.BaseUrl, out List<DiscoveredModel>? cached))

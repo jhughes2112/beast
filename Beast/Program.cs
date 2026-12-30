@@ -70,8 +70,9 @@ public class Program
 		bool unattended = prompt != null;
 		bool verbose    = unattended && switches.Contains("/verbose");
 
-		// --stats ends a successful unattended run with one line of totals on stderr.
-		bool stats = unattended && switches.Contains("/stats");
+		// --stats ends an unattended run with one line of totals on stderr, whatever the exit code (see Finish).
+		_stats   = unattended && switches.Contains("/stats");
+		_started = started;
 
 		// --worktree <name> selects (or creates) the worktree without showing the menu. Beast-only.
 		string? worktreeArg = null;
@@ -187,7 +188,7 @@ public class Program
 			}
 			catch (ConfigException)
 			{
-				return 1;
+				return Finish(1);
 			}
 
 			// A -p run makes a new session, so it needs only the container names its own must avoid (one CLI call).
@@ -198,11 +199,11 @@ public class Program
 				// The session menu leaves its screen up for the launch to take over; the error prints on the normal screen.
 				display.RestoreTerminal();
 				Console.Error.WriteLine(error);
-				return 1;
+				return Finish(1);
 			}
 			if (chosen == null)
 			{
-				return 0; // user left the session menu
+				return Finish(0); // user left the session menu
 			}
 
 			// The menu may have stopped or deleted containers; pair the session with its container as it is now.
@@ -218,7 +219,7 @@ public class Program
 			{
 				display.RestoreTerminal();
 				Console.Error.WriteLine($"Session '{chosen.Describe()}' of {chosen.Folder} is busy: its agent (container {existing.Name}) is running for another Beast window. Close that window, or stop the agent from the session menu.");
-				return 1;
+				return Finish(1);
 			}
 			SessionStore.Touch(chosen);
 			session      = chosen;
@@ -226,14 +227,23 @@ public class Program
 			agentContext = new LaunchDocker(AgentImage, log, chosen, existing, unattended);
 		}
 
-		int  exitCode;
-		long toolCalls;
-		long outputTokens;
+		int exitCode;
 		await using (BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, forcedModel, unattended))
 		{
-			exitCode     = await app.Run();
-			toolCalls    = app.RunToolCalls;
-			outputTokens = app.RunOutputTokens;
+			try
+			{
+				exitCode = await app.Run();
+			}
+			catch
+			{
+				// A run that throws still reports the work done before it failed; the exception then ends Beast as before.
+				_toolCalls    = app.RunToolCalls;
+				_outputTokens = app.RunOutputTokens;
+				Finish(1);
+				throw;
+			}
+			_toolCalls    = app.RunToolCalls;
+			_outputTokens = app.RunOutputTokens;
 		}
 
 		// An unattended run's session was made for it alone: once the app has shut its agent down and removed the
@@ -247,11 +257,24 @@ public class Program
 			}
 		}
 
-		if (stats && exitCode == 0)
-		{
-			Console.Error.WriteLine(BeastApp.StatsLine(toolCalls, outputTokens, Stopwatch.GetElapsedTime(started)));
-		}
+		return Finish(exitCode);
+	}
 
+	// The --stats state: whether the line is wanted, when the run began, and the agent's last reported totals.
+	private static bool _stats;
+	private static long _started;
+	private static long _toolCalls;
+	private static long _outputTokens;
+
+	// Every return after the switches are read goes through here. With --stats the run ends with its stats line on
+	// stderr, whatever the exit code: a run that fails part way (a provider 529 or 400) still reports the tokens it
+	// decoded, and a run that fails before the agent starts reports zeros.
+	private static int Finish(int exitCode)
+	{
+		if (_stats)
+		{
+			Console.Error.WriteLine(BeastApp.StatsLine(_toolCalls, _outputTokens, Stopwatch.GetElapsedTime(_started)));
+		}
 		return exitCode;
 	}
 
@@ -682,7 +705,7 @@ public class Program
 		Console.WriteLine("  --test            Run Beast transport tests locally");
 		Console.WriteLine("  --debug           Connect to an agent already running on port 13131 (for VS debugging).");
 		Console.WriteLine("  --verbose         With -p: report every conversation's messages on stderr as they arrive");
-		Console.WriteLine("  --stats           With -p: when the exit code is 0, end stderr with one line of totals over every conversation, subagents");
+		Console.WriteLine("  --stats           With -p: whatever the exit code, end stderr with one line of totals over every conversation, subagents");
 		Console.WriteLine("                    included: [stats] {\"tool_calls\": 12, \"output_tokens\": 3456, \"seconds\": 78.9}");
 		Console.WriteLine("  --help            Show this help");
 	}

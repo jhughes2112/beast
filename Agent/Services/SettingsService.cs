@@ -302,6 +302,51 @@ public class SettingsService
 		return found;
 	}
 
+	// Replaces each saved effort word its model does not offer with the one in force, for the models of one auto
+	// endpoint. Only options the endpoint itself lists count: a protocol's words are a guess, and no reason to
+	// change what the user saved. A blank stays blank, which means the model's default.
+	public void CorrectEfforts(string baseUrl, List<DiscoveredModel> catalog)
+	{
+		lock (_writeGate)
+		{
+			BeastSettings home    = LoadSettingsFromFile(_homeDirSettingsPath) ?? CreateDefaultHomeSettings();
+			bool          changed = false;
+			foreach (AutoProviderConfig auto in home.Auto)
+			{
+				if (!string.Equals(auto.BaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase))
+				{
+					continue;
+				}
+
+				foreach (AutoModelConfig model in auto.Models)
+				{
+					foreach (DiscoveredModel found in catalog)
+					{
+						if (!found.EffortsListed || found.Efforts == null || string.IsNullOrEmpty(model.ReasoningEffort)
+							|| !string.Equals(found.Id, model.Id, StringComparison.OrdinalIgnoreCase))
+						{
+							continue;
+						}
+
+						string inForce = ReasoningEffort.InForce(model.ReasoningEffort, found.Efforts, ReasoningEffort.DefaultOf(found.Efforts, found.DefaultEffort), found.ThinkingRequired);
+						if (inForce != model.ReasoningEffort)
+						{
+							Console.Error.WriteLine($"[Settings] '{model.Id}': reasoning effort '{model.ReasoningEffort}' is not one it offers ({string.Join(", ", found.Efforts)}); saved as '{inForce}'.");
+							model.ReasoningEffort = inForce;
+							changed               = true;
+						}
+					}
+				}
+			}
+
+			if (changed)
+			{
+				WriteSettings(_homeDirSettingsPath, home);
+				LoadSettings();
+			}
+		}
+	}
+
 	// Persists the image cap a provider stated when it refused a request for carrying too many. Same
 	// lookup and same "false = nowhere on disk to put it" contract as SaveModelReasoning.
 	public bool SaveModelMaxImages(string modelId, int maxImages)
