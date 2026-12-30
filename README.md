@@ -200,6 +200,8 @@ For benchmarks, `beast --stats -p "..."` ends stderr with one line, whatever the
 
 The totals cover every conversation, subagents included. Output tokens are the counts the providers report, including replies Beast discarded and retried. Seconds run from Beast's start to its exit.
 
+`--seed <n>` makes every conversation of the run, subagents included, sample under seed `n`, ahead of any seed a model has in its settings. Only Chat Completions endpoints take a seed; the Messages and Responses APIs have none, so a conversation on one of those is not seeded. A seed makes a server repeat itself only when the whole request matches, so a long run can still diverge.
+
 ---
 
 ## Repeatable runs

@@ -46,7 +46,8 @@ public class LlmModel
 		return new LlmModel(ConfigId, Endpoint, ApiKey, Extras, Headers, quiet);
 	}
 
-	// The same model with a seed its own settings do not give it, conferred by the seeded session that called it.
+	// The same model with a seed its own settings do not give it: conferred by the seeded session that called it, or forced
+	// for the whole run by Beast's --seed.
 	public LlmModel WithSeed(long seed)
 	{
 		ModelConfig seeded = CopyConfig();

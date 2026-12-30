@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -96,13 +97,29 @@ public class Program
 			}
 		}
 
+		// --seed <n> makes every conversation sample under that seed, where its protocol takes one (the agent's /force-seed).
+		long? forcedSeed = null;
+		foreach (string sw in switches)
+		{
+			if (sw == "/seed" || sw.StartsWith("/seed ", StringComparison.Ordinal))
+			{
+				string value = sw.Length > "/seed".Length ? sw.Substring("/seed ".Length).Trim() : string.Empty;
+				if (!long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
+				{
+					Console.Error.WriteLine($"--seed needs a whole number, not '{value}'.");
+					return Finish(1);
+				}
+				forcedSeed = parsed;
+			}
+		}
+
 		// /role is the TUI's model order editor; it means nothing on the command line.
 		foreach (string sw in switches)
 		{
 			if (sw == "/role" || sw.StartsWith("/role ", StringComparison.Ordinal))
 			{
 				Console.Error.WriteLine("--role is not a command-line option. Use --model <id> to run on one model.");
-				return 1;
+				return Finish(1);
 			}
 		}
 
@@ -112,7 +129,8 @@ public class Program
 		{
 			bool beastOnly = sw == "/help" || sw == "/h" || sw == "/verbose" || sw == "/stats" || sw == "/debug"
 				|| sw == "/worktree" || sw.StartsWith("/worktree ", StringComparison.Ordinal)
-				|| sw == "/model" || sw.StartsWith("/model ", StringComparison.Ordinal);
+				|| sw == "/model" || sw.StartsWith("/model ", StringComparison.Ordinal)
+				|| sw == "/seed" || sw.StartsWith("/seed ", StringComparison.Ordinal);
 			if (!beastOnly)
 			{
 				agentSwitches.Add(sw);
@@ -228,7 +246,7 @@ public class Program
 		}
 
 		int exitCode;
-		await using (BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, forcedModel, unattended))
+		await using (BeastApp app = new BeastApp(agentContext, messages, display, log, agentName, session, forcedModel, unattended, forcedSeed))
 		{
 			try
 			{
@@ -707,6 +725,7 @@ public class Program
 		Console.WriteLine("  --verbose         With -p: report every conversation's messages on stderr as they arrive");
 		Console.WriteLine("  --stats           With -p: whatever the exit code, end stderr with one line of totals over every conversation, subagents");
 		Console.WriteLine("                    included: [stats] {\"tool_calls\": 12, \"output_tokens\": 3456, \"seconds\": 78.9}");
+		Console.WriteLine("  --seed <n>        Every conversation, subagents included, samples under seed n where the model's protocol takes one");
 		Console.WriteLine("  --help            Show this help");
 	}
 

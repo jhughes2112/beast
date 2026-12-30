@@ -616,7 +616,7 @@ public class LlmRegistry
 
 		DetectedProtocol protocol = DetectedProtocol.Unknown;
 		_probeCache.TryGetValue(model.Endpoint, out protocol);
-		model = WithConferredSeed(model, protocol, conferredSeed);
+		model = Seeded(model, protocol, conferredSeed);
 		if (withoutReasoning || role.NoReasoning)
 		{
 			model = model.WithoutReasoning();
@@ -626,7 +626,17 @@ public class LlmRegistry
 		return new LlmService(model, protocol, GetOrCreateAvailability(model.ConfigId), GetOrCreateEndpointFacts(model.Endpoint), ModelIdsServing(role), ApplyLearnedCapability);
 	}
 
-	// The seed a session runs under: its own model's when that protocol takes one, or the one conferred on it.
+	// The seed of the whole run, from Beast's --seed (the agent's /force-seed); null when none is forced. It wins over every
+	// model's own seed, so one number decides the sampling of every conversation whose protocol takes a seed.
+	private long? _forcedSeed;
+
+	public void ForceSeed(long seed)
+	{
+		_forcedSeed = seed;
+	}
+
+	// The seed a session runs under: the forced one, else its own model's when that protocol takes one, else the one
+	// conferred on it.
 	public long? SeedOf(Session session)
 	{
 		long? seed = null;
@@ -639,13 +649,22 @@ public class LlmRegistry
 				seed = model.Config.Seed;
 			}
 		}
-		return seed ?? session.Data.ConferredSeed;
+		return _forcedSeed ?? seed ?? session.Data.ConferredSeed;
 	}
 
-	private static LlmModel WithConferredSeed(LlmModel model, DetectedProtocol protocol, long? conferredSeed)
+	// The model with the seed it samples under, when its protocol takes one: the forced seed, else its own, else the
+	// conferred one.
+	private LlmModel Seeded(LlmModel model, DetectedProtocol protocol, long? conferredSeed)
 	{
-		bool confer = conferredSeed.HasValue && !model.Config.Seed.HasValue && ProtocolProxy.TakesSeed(protocol);
-		return confer ? model.WithSeed(conferredSeed!.Value) : model;
+		if (!ProtocolProxy.TakesSeed(protocol))
+		{
+			return model;
+		}
+		if (_forcedSeed.HasValue)
+		{
+			return model.WithSeed(_forcedSeed.Value);
+		}
+		return conferredSeed.HasValue && !model.Config.Seed.HasValue ? model.WithSeed(conferredSeed.Value) : model;
 	}
 
 	// Builds a service for the next model below the current one in its role list — the automatic equivalent
@@ -739,7 +758,7 @@ public class LlmRegistry
 
 		DetectedProtocol protocol = DetectedProtocol.Unknown;
 		_probeCache.TryGetValue(model.Endpoint, out protocol);
-		model = WithConferredSeed(model, protocol, conferredSeed);
+		model = Seeded(model, protocol, conferredSeed);
 		return new LlmService(model, protocol, avail, GetOrCreateEndpointFacts(model.Endpoint), new List<string> { modelId }, ApplyLearnedCapability);
 	}
 

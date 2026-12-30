@@ -79,6 +79,8 @@ public class BeastApp : IAsyncDisposable
 	private readonly SessionRecord? _session;
 	// --model: the one model every conversation runs on, sent to the agent before anything else; empty when none.
 	private readonly string _forcedModel;
+	// --seed: the sampling seed of every conversation, sent to the agent before anything else; null when none.
+	private readonly long? _forcedSeed;
 	// beast -p: nobody is at the keyboard, and Beast quits once the prompt's work is done.
 	private readonly bool _unattended;
 	// Set when the session is finished (the agent's /finish, or Finish after the connection was lost); on
@@ -126,9 +128,10 @@ public class BeastApp : IAsyncDisposable
 	private readonly System.Collections.Concurrent.ConcurrentQueue<(FrameType Type, string SessionId, string Content)> _frameQueue
 		= new System.Collections.Concurrent.ConcurrentQueue<(FrameType, string, string)>();
 
-	public BeastApp(ILauncher agentContext, List<string> messages, IDisplay display, ClientLog log, string agentName, SessionRecord? session, string forcedModel, bool unattended = false)
+	public BeastApp(ILauncher agentContext, List<string> messages, IDisplay display, ClientLog log, string agentName, SessionRecord? session, string forcedModel, bool unattended = false, long? forcedSeed = null)
 	{
 		_unattended   = unattended;
+		_forcedSeed   = forcedSeed;
 		_agentContext = agentContext;
 		_messages     = messages;
 		_display      = display;
@@ -360,6 +363,11 @@ public class BeastApp : IAsyncDisposable
 			if (_forcedModel.Length > 0)
 			{
 				await _wsClient.SendAsync($"|/force-model {_forcedModel}", _cts.Token);
+			}
+
+			if (_forcedSeed.HasValue)
+			{
+				await _wsClient.SendAsync(FormattableString.Invariant($"|/force-seed {_forcedSeed.Value}"), _cts.Token);
 			}
 
 			if (_unattended)

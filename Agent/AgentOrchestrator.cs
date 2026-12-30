@@ -1520,7 +1520,7 @@ public class AgentOrchestrator : ISessionOrchestrator
 	// and never reaches the agent, which presents as a silent hang.
 	public static readonly HashSet<string> GlobalCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 	{
-		"quit", "finish", "reload", "help", "delete-session", "rename-session", "test", "clear", "force-model", "unattended", "client-ready",
+		"quit", "finish", "reload", "help", "delete-session", "rename-session", "test", "clear", "force-model", "force-seed", "unattended", "client-ready",
 		"config-endpoints", "config-catalog", "config-apply", "config-test", "config-search-apply", "config-endpoint-move", "config-hallmonitor",
 		"config-roles", "config-role-apply", "client-task"
 	};
@@ -2663,6 +2663,20 @@ public class AgentOrchestrator : ISessionOrchestrator
 				if (spaceIdx >= 0)
 				{
 					_roleService.ForceModel(trimmed.Substring(spaceIdx + 1).Trim());
+				}
+
+				break;
+			case "force-seed":
+				// Beast's --seed, sent before /client-ready: every conversation samples under this seed where its protocol
+				// takes one. A value that is not a number is refused, so a typo cannot leave the run unseeded unnoticed.
+				if (spaceIdx >= 0 && long.TryParse(trimmed.Substring(spaceIdx + 1).Trim(), System.Globalization.NumberStyles.Integer,
+					System.Globalization.CultureInfo.InvariantCulture, out long forcedSeed))
+				{
+					_registry.ForceSeed(forcedSeed);
+				}
+				else
+				{
+					_transport.Error(sessionId, $"/force-seed needs a whole number: {trimmed}");
 				}
 
 				break;
