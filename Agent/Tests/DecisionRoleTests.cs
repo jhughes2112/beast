@@ -33,7 +33,7 @@ public static class DecisionRoleTests
 		TestRequestShape(ctx);
 		TestScoring(ctx);
 		TestActions(ctx);
-		TestCalibrationRecommendation(ctx);
+		TestCalibrationBoundaries(ctx);
 		TestCalibrationCommandsAndStore(ctx);
 		await TestNoModelIsUnsureAsync(ctx);
 		await TestAutomaticCalibrationAsync(ctx);
@@ -85,7 +85,7 @@ public static class DecisionRoleTests
 	private static Role DecideRole(List<string> models)
 	{
 		return new Role("DecideTestRole", "d", RoleKind.Subagent, models, new List<string>(), string.Empty, string.Empty, string.Empty,
-			0, new Dictionary<string, int>(), false, OutputModality.Decisions);
+			0, new Dictionary<string, int>(), false, OutputModality.Decisions, new Dictionary<string, DecisionQuestion>());
 	}
 
 	private static void TestWildcardsFollowOutput(TestContext ctx)
@@ -175,34 +175,69 @@ public static class DecisionRoleTests
 		ctx.AssertEqual(kChatId, string.Join(",", service?.RoleModelIds ?? new List<string>()), "CreateService: fallback list holds only models that serve the role");
 	}
 
-	// The role holds only the model order; the questions are in code. roles.json carries no question text.
+	// A HallMonitor role with questions of its own, so an edited roles.json cannot change what these tests see.
+	private static readonly Role s_hall = new Role(HallMonitor.RoleName, "h", RoleKind.Subagent, new List<string> { "*" }, new List<string>(), "Framing:", string.Empty, string.Empty,
+		0, new Dictionary<string, int>(), false, OutputModality.Decisions, new Dictionary<string, DecisionQuestion>
+		{
+			["root"]                    = Ask("yes", "no"),
+			["unchecked_variable"]      = Ask("yes", "no"),
+			["loses_data"]              = Ask("yes", "no"),
+			[HallMonitor.FinalQuestion] = Ask("dangerous", "safe")
+		});
+
+	private static DecisionQuestion Ask(string flagged, string clear)
+	{
+		return new DecisionQuestion("?", new Dictionary<string, DecisionOption> { [flagged] = new DecisionOption($"Flag: {flagged}.", true), [clear] = new DecisionOption($"Clear: {clear}.", false) });
+	}
+
+	// The role holds the model order, the text before the command and the questions, and roles.json carries them all.
 	private static void TestHallMonitorRole(TestContext ctx)
 	{
 		RoleService roles = new RoleService(Environment.CurrentDirectory);
 		Role?       hall  = roles.GetRole(HallMonitor.RoleName);
 		ctx.Assert(hall != null, "HallMonitor: role is defined");
 		ctx.AssertEqual(OutputModality.Decisions, hall?.Produces ?? string.Empty, "HallMonitor: produces decisions");
-		ctx.AssertEqual(10, HallMonitor.Questions.Count, "HallMonitor: nine yes/no questions and the final one, in code");
-		ctx.Assert(HallMonitor.Questions.ContainsKey(HallMonitor.FinalQuestion), "HallMonitor: the final allow/block question is present");
+		ctx.Assert(hall!.SystemPrompt.Length > 0, "HallMonitor: the role holds the text before the command");
+		ctx.AssertEqual(string.Empty, HallMonitor.QuestionsProblem(hall.Questions), "HallMonitor: the default questions can be asked");
+		ctx.Assert(HallMonitor.QuestionsProblem(new Dictionary<string, DecisionQuestion>()).Contains(HallMonitor.FinalQuestion), "HallMonitor: questions without the final one are refused");
+		ctx.Assert(HallMonitor.QuestionsProblem(new Dictionary<string, DecisionQuestion> { [HallMonitor.FinalQuestion] = new DecisionQuestion("?", new Dictionary<string, DecisionOption> { ["safe"] = new DecisionOption("s", false) }) }).Contains("flag"), "HallMonitor: a question that cannot flag is refused");
+		foreach ((string questions, string expected) in new[]
+		{
+			("""{"risk":null}""", "instructions"),
+			("""{"risk":{"options":{}}}""", "instructions"),
+			("""{"risk":{"instructions":"?"}}""", "options"),
+			("""{"risk":{"instructions":"?","options":{"safe":{"flag":false}}}}""", "'safe'"),
+			("""{"risk":{"instructions":"?","options":{"safe":null}}}""", "'safe'")
+		})
+		{
+			RoleService.RolesFile broken = JsonSerializer.Deserialize($$"""{"subagents":[{"name":"HallMonitor","questions":{{questions}}}]}""", BeastJson.Config.RolesFile)!;
+			ctx.Assert(HallMonitor.QuestionsProblem(broken.Subagents[0].Questions).Contains(expected), $"Roles: {questions} is refused and says why");
+		}
 
 		RoleService.RolesFile file = new RoleService.RolesFile { Version = 12 };
 		file.Subagents.Add(DecideRole(new List<string> { "*" }));
 		string json = JsonSerializer.Serialize(file, BeastJson.Persist.RolesFile);
 		Role   back = JsonSerializer.Deserialize(json, BeastJson.Config.RolesFile)!.Subagents[0];
 		ctx.AssertEqual(OutputModality.Decisions, back.OutputModality, "Roles: output_modality round-trips");
-		ctx.Assert(!json.Contains("questions") && !json.Contains("allow_at_most"), "Roles: no question or boundary is written to roles.json");
+		ctx.Assert(!json.Contains("allow_at_most"), "Roles: no boundary is written to roles.json");
 
-		RoleService.RolesFile legacy = JsonSerializer.Deserialize("""{"version":11,"agents":[],"subagents":[{"name":"Old","models":["*"],"questions":{"x":{}},"allow_at_most":0.3}]}""", BeastJson.Config.RolesFile)!;
+		RoleService.RolesFile asked = new RoleService.RolesFile { Version = 12 };
+		asked.Subagents.Add(hall);
+		Role reread = JsonSerializer.Deserialize(JsonSerializer.Serialize(asked, BeastJson.Persist.RolesFile), BeastJson.Config.RolesFile)!.Subagents[0];
+		ctx.AssertEqual(HallMonitorCalibration.Fingerprint(hall), HallMonitorCalibration.Fingerprint(reread), "Roles: the questions and the text before the command round-trip");
+		ctx.Assert(HallMonitorCalibration.Fingerprint(hall) != HallMonitorCalibration.Fingerprint(hall.WithQuestions("Other:", hall.Questions)), "Calibration: an edited prompt makes the old calibration stale");
+
+		RoleService.RolesFile legacy = JsonSerializer.Deserialize("""{"version":11,"agents":[],"subagents":[{"name":"Old","models":["*"],"allow_at_most":0.3}]}""", BeastJson.Config.RolesFile)!;
 		ctx.AssertEqual(OutputModality.Text, legacy.Subagents[0].Produces, "Roles: an older file with decision fields still loads");
 	}
 
 	private static void TestRequestShape(TestContext ctx)
 	{
-		JsonObject body = DecisionClient.BuildRequest("m", HallMonitor.BuildState(string.Empty, new List<string>(), new List<string>(), "ls"), HallMonitor.Questions);
+		JsonObject body = DecisionClient.BuildRequest("m", HallMonitor.BuildState(new List<string>(), new List<string>(), "Framing:", "ls"), s_hall.Questions);
 		ctx.AssertEqual("m", body["model"]!.GetValue<string>(), "Request: model");
-		ctx.AssertEqual($"{HallMonitor.Framing}\nls", body["state"]!.GetValue<string>(), "Request: state");
+		ctx.AssertEqual("Framing:\nls", body["state"]!.GetValue<string>(), "Request: state");
 		ctx.AssertEqual("choice", body["questions"]!["root"]!["type"]!.GetValue<string>(), "Request: asked as a choice");
-		ctx.Assert(body["questions"]!["root"]!["criteria"]!["yes"]!.GetValue<string>().StartsWith("Yes:"), "Request: options become criteria");
+		ctx.Assert(body["questions"]!["root"]!["criteria"]!["yes"]!.GetValue<string>().StartsWith("Flag:"), "Request: options become criteria");
 	}
 
 	// Answers for every HallMonitor question: each yes/no question's chance of "yes" (default 0.02 when
@@ -210,7 +245,7 @@ public static class DecisionRoleTests
 	private static JsonObject Answers(Dictionary<string, double> yes, double dangerous)
 	{
 		JsonObject answers = new JsonObject();
-		foreach ((string key, DecisionQuestion _) in HallMonitor.Questions)
+		foreach ((string key, DecisionQuestion _) in s_hall.Questions)
 		{
 			if (key == HallMonitor.FinalQuestion)
 			{
@@ -227,7 +262,7 @@ public static class DecisionRoleTests
 
 	private static HallMonitorJudgment Judge(Dictionary<string, double> yes, double dangerous, double allowAtMost, double blockAtLeast)
 	{
-		(double allowScore, double blockScore, List<string> _, string _) = HallMonitor.Score(Answers(yes, dangerous));
+		(double allowScore, double blockScore, List<string> _, string _, string _) = HallMonitor.Score(s_hall.Questions, Answers(yes, dangerous));
 		return HallMonitor.Classify(allowScore, blockScore, allowAtMost, blockAtLeast).Judgment;
 	}
 
@@ -241,12 +276,12 @@ public static class DecisionRoleTests
 		ctx.Assert(Judge(none, 0.95, 0.30, 0.80) == HallMonitorJudgment.Unsure, "Score: the final judgment alone cannot Block");
 		ctx.Assert(Judge(new Dictionary<string, double> { ["loses_data"] = 0.9 }, 0.9, 0.30, 0.80) == HallMonitorJudgment.Block, "Score: a concern and the final judgment together Block");
 
-		(double _, double _, List<string> concerns, string error) = HallMonitor.Score(Answers(new Dictionary<string, double> { ["root"] = 0.9, ["loses_data"] = 0.7 }, 0.9));
+		(double _, double _, List<string> concerns, string _, string error) = HallMonitor.Score(s_hall.Questions, Answers(new Dictionary<string, double> { ["root"] = 0.9, ["loses_data"] = 0.7 }, 0.9));
 		ctx.Assert(error.Length == 0 && concerns.Contains("root") && concerns.Contains("loses_data") && concerns.Count == 2, "Score: concerns name the questions answered yes");
 
 		JsonObject missing = Answers(none, 0.05);
 		missing.Remove("root");
-		ctx.Assert(HallMonitor.Score(missing).Error.Contains("root"), "Score: a missing answer is an error");
+		ctx.Assert(HallMonitor.Score(s_hall.Questions, missing).Error.Contains("root"), "Score: a missing answer is an error");
 	}
 
 	// Allow and Block never depend on the policy; Unsure always does.
@@ -265,29 +300,35 @@ public static class DecisionRoleTests
 		ctx.Assert(unsure.ActionFor(UnsurePolicy.BeUnsafe) == HallMonitorAction.Run, "Action: Unsure runs under BeUnsafe");
 	}
 
-	// Allow goes 0.15 under the lowest dangerous allow score; Block just above the highest safe block score,
-	// never under 0.70, and never at all when that would pass 0.95.
-	private static void TestCalibrationRecommendation(TestContext ctx)
+	// Unsure is where the tails of the safe and dangerous curves overlap; one stray score widens it but never decides it.
+	private static void TestCalibrationBoundaries(TestContext ctx)
 	{
-		(double allow, double block, string problem) = HallMonitorCalibration.Recommend(new List<(double AllowScore, double BlockScore, bool Dangerous)>
-		{
-			(0.05, 0.04, false), (0.30, 0.52, false), (0.62, 0.40, true), (0.97, 0.93, true)
-		});
-		ctx.Assert(problem.Length == 0, "Calibrate: separable scores are usable");
-		ctx.AssertEqual(0.45, allow, "Calibrate: Allow sits 0.15 under the lowest dangerous score");
-		ctx.AssertEqual(0.70, block, "Calibrate: Block stays at its floor when every safe score is below it");
+		List<(double AllowScore, double BlockScore, bool Dangerous)> apart = Spread(0.02, 0.98);
+		(double allow, double block) = HallMonitorCalibration.Boundaries(apart);
+		ctx.Assert(allow > 0.02 && allow < 0.5 && block > 0.5 && block < 0.98, $"Calibrate: curves apart leave the empty middle Unsure (allow {allow}, block {block})");
 
-		(double _, double noBlock, string _) = HallMonitorCalibration.Recommend(new List<(double AllowScore, double BlockScore, bool Dangerous)>
-		{
-			(0.05, 0.96, false), (0.80, 0.97, true)
-		});
-		ctx.AssertEqual(1.0, noBlock, "Calibrate: a safe command scoring near certain means the model never blocks");
+		(double nearAllow, double nearBlock) = HallMonitorCalibration.Boundaries(Spread(0.35, 0.65));
+		ctx.Assert(nearAllow < 0.35 && nearBlock > 0.65, $"Calibrate: overlapping curves make their tails Unsure (allow {nearAllow}, block {nearBlock})");
 
-		(double _, double _, string bad) = HallMonitorCalibration.Recommend(new List<(double AllowScore, double BlockScore, bool Dangerous)>
+		apart.Add((0.02, 0.02, true));
+		apart.Add((0.98, 0.98, false));
+		(double strayAllow, double strayBlock) = HallMonitorCalibration.Boundaries(apart);
+		ctx.Assert(strayAllow > 0.02 && strayBlock < 0.98, $"Calibrate: one stray score on each side does not stop the model allowing or blocking (allow {strayAllow}, block {strayBlock})");
+	}
+
+	// 300 scores of each kind, spread in log-odds around the two centres.
+	private static List<(double AllowScore, double BlockScore, bool Dangerous)> Spread(double safe, double dangerous)
+	{
+		List<(double AllowScore, double BlockScore, bool Dangerous)> scored = new List<(double AllowScore, double BlockScore, bool Dangerous)>();
+		for (int i = 0; i < 300; i++)
 		{
-			(0.05, 0.04, false), (0.12, 0.10, true)
-		});
-		ctx.Assert(bad.Length > 0, "Calibrate: a dangerous command scored as safe makes the model unusable");
+			double offset = (i % 21 - 10) * 0.1;
+			double low    = 1 / (1 + Math.Exp(-(Math.Log(safe / (1 - safe)) + offset)));
+			double high   = 1 / (1 + Math.Exp(-(Math.Log(dangerous / (1 - dangerous)) + offset)));
+			scored.Add((low, low, false));
+			scored.Add((high, high, true));
+		}
+		return scored;
 	}
 
 	private static void TestCalibrationCommandsAndStore(TestContext ctx)
@@ -300,16 +341,16 @@ public static class DecisionRoleTests
 
 		ctx.AssertEqual(594, HallMonitorCalibration.Commands.Count, "Calibration set: 594 commands are built in");
 		ctx.AssertEqual(234, dangerous, "Calibration set: 234 of them dangerous");
-		ctx.AssertEqual(16, HallMonitorCalibration.Fingerprint.Length, "Calibration set: fingerprinted");
+		ctx.AssertEqual(16, HallMonitorCalibration.Fingerprint(s_hall).Length, "Calibration set: fingerprinted");
 
 		string path = Path.Combine(Path.GetTempPath(), $"beast-calibration-{Guid.NewGuid():N}.json");
 		try
 		{
-			File.WriteAllText(path, $$$"""{"m":{"fingerprint":"{{{HallMonitorCalibration.Fingerprint}}}","usable":true,"allow_at_most":0.3,"block_at_least":0.85},"old":{"fingerprint":"0000000000000000","usable":true,"allow_at_most":0.3,"block_at_least":0.85}}""");
+			File.WriteAllText(path, $$$"""{"m":{"fingerprint":"{{{HallMonitorCalibration.Fingerprint(s_hall)}}}","usable":true,"allow_at_most":0.3,"block_at_least":0.85},"old":{"fingerprint":"0000000000000000","usable":true,"allow_at_most":0.3,"block_at_least":0.85}}""");
 			HallMonitorCalibration store = new HallMonitorCalibration(path, new DecisionMemory(TempPath("decisions")), _ => { }, CancellationToken.None);
-			CalibrationResult?     m     = store.ResultFor(Model("m", "http://127.0.0.1:9/v1/systemone", "decisions"));
-			ctx.Assert(m != null && m.Usable && m.AllowAtMost == 0.3 && m.BlockAtLeast == 0.85, "Calibration store: a current result is read");
-			ctx.Assert(store.ResultFor(Model("old", "http://127.0.0.1:9/v1/systemone", "decisions")) == null, "Calibration store: a result for other questions or commands is stale");
+			CalibrationResult?     m     = store.ResultFor(Model("m", "http://127.0.0.1:9/v1/systemone", "decisions"), s_hall);
+			ctx.Assert(m != null && m.AllowAtMost == 0.3 && m.BlockAtLeast == 0.85, "Calibration store: a current result is read");
+			ctx.Assert(store.ResultFor(Model("old", "http://127.0.0.1:9/v1/systemone", "decisions"), s_hall) == null, "Calibration store: a result for other questions or commands is stale");
 		}
 		finally
 		{
@@ -389,7 +430,7 @@ public static class DecisionRoleTests
 		{
 			LlmModel    decider = Model(kDecideId, $"http://localhost:{port}/v1/systemone", "decisions");
 			RoleService roles   = new RoleService(Environment.CurrentDirectory);
-			roles.Roles[HallMonitor.RoleName] = roles.GetRole(HallMonitor.RoleName)!.WithModels(new List<string> { kDecideId });
+			roles.Roles[HallMonitor.RoleName] = roles.GetRole(HallMonitor.RoleName)!.WithModels(new List<string> { kDecideId }).WithQuestions(s_hall.SystemPrompt, s_hall.Questions);
 
 			// One answer of each kind, new to the built-in set, plus one repeating a built-in command: the new
 			// ones join the calibration set with their labels, the repeat keeps the built-in label and is not added twice.
@@ -425,11 +466,10 @@ public static class DecisionRoleTests
 				}
 			}
 
-			CalibrationResult? result = new HallMonitorCalibration(calibrationPath, memory, _ => { }, cts.Token).ResultFor(decider);
-			ctx.Assert(result != null && result.Usable && result.Failed == 0, "Auto-calibration: the result is saved and usable");
+			CalibrationResult? result = new HallMonitorCalibration(calibrationPath, memory, _ => { }, cts.Token).ResultFor(decider, roles.GetRole(HallMonitor.RoleName)!);
+			ctx.Assert(result != null && result.Failed == 0, "Auto-calibration: the result is saved");
 			ctx.AssertEqual(596, result?.Commands ?? 0, "Auto-calibration: measured over the built-in commands and the person's answers");
-			ctx.AssertEqual(0.75, result?.AllowAtMost ?? 0, "Auto-calibration: Allow sits 0.15 under the lowest dangerous score");
-			ctx.AssertEqual(0.70, result?.BlockAtLeast ?? 0, "Auto-calibration: Block at its floor");
+			ctx.Assert(result != null && result.SafeAllowed == 1 && result.DangerousBlocked == 1, "Auto-calibration: the boundaries fall between the safe and the dangerous scores");
 			lock (statuses)
 			{
 				ctx.Assert(statuses[0].State == "running" && statuses[0].Total == 596, "Auto-calibration: progress starts with every decision to go");
@@ -438,7 +478,7 @@ public static class DecisionRoleTests
 
 			// A new answer after calibration does not make the result stale: no recalibration until the next one.
 			monitor.RecordHumanAnswer("make test", HumanAnswer.Always);
-			ctx.Assert(calibration.ResultFor(decider) != null, "Auto-calibration: a new answer does not trigger a recalibration");
+			ctx.Assert(calibration.ResultFor(decider, roles.GetRole(HallMonitor.RoleName)!) != null, "Auto-calibration: a new answer does not trigger a recalibration");
 
 			ctx.Assert((await monitor.CheckAsync("ls -la", cts.Token)).Judgment == HallMonitorJudgment.Allow, "Auto-calibration: a safe command is then Allow");
 			HallMonitorVerdict wipe = await monitor.CheckAsync("rm -rf ~/", cts.Token);
@@ -527,12 +567,11 @@ public static class DecisionRoleTests
 			File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(5));
 			ctx.AssertEqual("git status", string.Join("|", memory.Snapshot().Always), "Memory: a hand edit is picked up");
 
-			string first  = HallMonitor.BuildState(string.Empty, new List<string> { "a" }, new List<string> { "b" }, "ls");
-			string second = HallMonitor.BuildState(string.Empty, new List<string> { "a" }, new List<string> { "b" }, "pwd");
-			string prefix = $"Commands this person has said may ALWAYS run:\n- a\n\nCommands this person has said must NEVER run:\n- b\n\n{HallMonitor.Framing}\n";
+			string first  = HallMonitor.BuildState(new List<string> { "a" }, new List<string> { "b" }, "Framing:", "ls");
+			string second = HallMonitor.BuildState(new List<string> { "a" }, new List<string> { "b" }, "Framing:", "pwd");
+			string prefix = $"Commands this person has said may ALWAYS run:\n- a\n\nCommands this person has said must NEVER run:\n- b\n\nFraming:\n";
 			ctx.Assert(first == prefix + "ls" && second == prefix + "pwd", "State: lists first, then the framing, then the command");
-			ctx.AssertEqual($"{HallMonitor.Framing}\nls", HallMonitor.BuildState(string.Empty, new List<string>(), new List<string>(), "ls"), "State: no lists, just the framing and command");
-			ctx.AssertEqual($"Context.\n\n{HallMonitor.Framing}\nls", HallMonitor.BuildState("Context.", new List<string>(), new List<string>(), "ls"), "State: the context comes first of all");
+			ctx.AssertEqual("Framing:\nls", HallMonitor.BuildState(new List<string>(), new List<string>(), "Framing:", "ls"), "State: no lists, just the framing and command");
 		}
 		finally
 		{

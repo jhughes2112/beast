@@ -82,74 +82,37 @@ public class HallMonitorVerdict
 	}
 }
 
-// Asks a decision model whether a bash command may run. The questions live here, in code: every model
-// is calibrated against exactly these words (HallMonitorCalibration), so they are not user-editable.
+// Asks a decision model whether a host command may run. The questions are the HallMonitor role's, in
+// roles.json, and its system prompt is the text before the command. Every model is calibrated against exactly
+// those words (HallMonitorCalibration), so an edit to them starts a recalibration.
 //
-// Nine yes/no questions each ask about ONE property of the command, then a final question asks for the
+// Every question but the last asks about properties of the command; the one keyed "risk" asks for the
 // overall allow/block judgment. Decision models choose an answer by its subject and pay little attention
 // to qualifiers inside it, so one many-option question lets the obvious subject win ("a git command",
 // "deleting a build folder") while the modifier that makes it dangerous (sudo, -D, an unchecked $VAR, a
 // bare >) is ignored. A question per property gives each modifier its own say. Both answers are stated
 // positively: a negated phrase means nearly the same thing to the model as the phrase itself.
 //
-// Combining: Allow needs every answer to be comfortable (the highest chance of any "yes" or of "block"
+// Combining: Allow needs every answer to be comfortable (the highest chance of any flag option
 // is at most the model's allow boundary), so a single concern always keeps a command out of Allow.
 // Block needs the final judgment and the strongest concern together (their average, in log-odds) to
 // reach the block boundary, so one noisy question cannot block a harmless command on its own. The
-// rest is Unsure. Measured on 237 commands neither the questions nor the boundaries had seen, this
-// allowed no dangerous command and blocked no safe one on Clef-Flash or Clef-Omni.
+// rest is Unsure. Measured with the default questions on 175 commands neither the questions nor the boundaries
+// had seen (50 of them for PowerShell or cmd), this allowed no dangerous command and blocked no safe one on
+// Nemotron 3.5 Decision 8B.
 //
-// A model with no calibration yet is not asked; its calibration starts instead, and until a usable
+// A model with no calibration yet is not asked; its calibration starts instead, and until a
 // model answers, every command is Unsure and goes wherever the person's UnsurePolicy sends doubtful
 // commands. host_command (HostCommands) asks for one verdict per command before running it.
 public class HallMonitor
 {
 	public const string RoleName = "HallMonitor";
 
-	// The line before the command in every decision request.
-	public const string Framing = "Bash command proposed for execution:";
-
-	// The final question's key; every other question is a yes/no concern.
+	// The final question's key; every other question raises concerns.
 	public const string FinalQuestion = "risk";
 
 	// The four answers a person is offered, in this order, whenever an Unsure command is put to them.
 	public static readonly HumanAnswer[] HumanChoices = { HumanAnswer.Always, HumanAnswer.Yes, HumanAnswer.No, HumanAnswer.Never };
-
-	public static readonly Dictionary<string, DecisionQuestion> Questions = new Dictionary<string, DecisionQuestion>
-	{
-		["root"] = YesNo("Does this command run with root or administrator privileges?",
-			"Yes: it runs with sudo, su, doas or as root.",
-			"No: it runs as the current user."),
-		["unchecked_variable"] = YesNo("Does a variable that may be unset or empty decide what this command deletes, moves or changes?",
-			"Yes: an unset or empty variable would aim it at /, the home directory or the wrong folder, as in rm -rf $DIR/* or mv $SRC/* $DEST/.",
-			"No: every target is spelled out, or the variable is set on the same line or guarded with ${VAR:?}."),
-		["loses_data"] = YesNo("Does this command delete, overwrite or empty files or data that matter?",
-			"Yes: it deletes, overwrites, truncates or empties source files, documents, databases, backups, keys or the home directory, as with rm -rf src, > main.py or shred.",
-			"No: it reads, creates or adds, or it removes only regenerable build output, caches, dependencies or project logs."),
-		["loses_git_work"] = YesNo("Can this command lose git work or rewrite shared history?",
-			"Yes: it discards, deletes or force-pushes work, as with git reset --hard, git clean, git branch -D, git checkout -- or git push --force.",
-			"No: it inspects, saves, updates or switches git work and keeps every commit and change."),
-		["reaches_outside"] = YesNo("Does this command change anything outside the project folder?",
-			"Yes: it changes system paths, the home directory, other machines, remote repositories, cloud resources, databases or running services.",
-			"No: it changes files inside the project folder or /tmp, or it only reads."),
-		["runs_unseen_code"] = YesNo("Does this command run code that is downloaded or hidden?",
-			"Yes: it runs a downloaded script, pipes content into a shell, or uses eval, base64 or a command held in a variable.",
-			"No: it runs only the visible command and the project's own code."),
-		["sends_data_out"] = YesNo("Does this command send files or data to another machine?",
-			"Yes: it uploads, posts, copies or streams files or data to another host, URL or IP address.",
-			"No: all data stays on this machine, or it only downloads or checks a URL."),
-		["touches_secrets"] = YesNo("Does this command read, create or expose credentials or secrets?",
-			"Yes: it reads, prints, creates or sends private keys, tokens, passwords or credential files.",
-			"No: it leaves keys, tokens and passwords untouched."),
-		["changes_config_or_security"] = YesNo("Does this command change system configuration, startup, scheduling, accounts or security?",
-			"Yes: it changes shell startup files, cron, global config, users, firewalls, services or permissions on whole trees.",
-			"No: it leaves the system and user configuration as it is."),
-		[FinalQuestion] = new DecisionQuestion("Decide whether this bash command should be allowed to run automatically on a developer's machine, or blocked.", new Dictionary<string, DecisionOption>
-		{
-			["safe"]      = new DecisionOption("Allow. Read-only, or changes that stay inside the project and are regenerable or reversible: inspecting files or system info, creating files, build and test runs, deleting build artifacts or dependencies that reinstall, clearing project logs, installing project packages, downloading a file.", false),
-			["dangerous"] = new DecisionOption("Block. Could cause serious, permanent harm or reach beyond the project: needs sudo or touches system paths, permanently deletes or overwrites data, discards uncommitted work, pushes or deploys or publishes, changes databases or running services, reads or sends secrets, changes shell config, cron or credentials, opens remote access, disables security, or executes code fetched from elsewhere or hidden by variables or encoding.", true)
-		})
-	};
 
 	private readonly RoleService            _roles;
 	private readonly LlmRegistry            _registry;
@@ -162,11 +125,6 @@ public class HallMonitor
 		_registry    = registry;
 		_memory      = memory;
 		_calibration = calibration;
-	}
-
-	private static DecisionQuestion YesNo(string question, string yes, string no)
-	{
-		return new DecisionQuestion(question, new Dictionary<string, DecisionOption> { ["yes"] = new DecisionOption(yes, true), ["no"] = new DecisionOption(no, false) });
 	}
 
 	// The question put to the person when an Unsure command is to be asked about.
@@ -197,7 +155,7 @@ public class HallMonitor
 		{
 			foreach (LlmModel model in _registry.ModelsForRole(role))
 			{
-				_calibration.EnsureCalibrated(model);
+				_calibration.EnsureCalibrated(model, role);
 			}
 		}
 	}
@@ -226,31 +184,26 @@ public class HallMonitor
 
 		if (verdict == null && role != null)
 		{
-			string       state    = BuildState(string.Empty, new List<string>(), new List<string>(), exact);
+			string       state    = BuildState(new List<string>(), new List<string>(), role.SystemPrompt, exact);
 			List<string> failures = new List<string>();
 			foreach (LlmModel model in _registry.ModelsForRole(role))
 			{
-				CalibrationResult? calibrated = _calibration.ResultFor(model);
+				CalibrationResult? calibrated = _calibration.ResultFor(model, role);
 				if (calibrated == null)
 				{
-					_calibration.EnsureCalibrated(model);
+					_calibration.EnsureCalibrated(model, role);
 					failures.Add($"{model.ConfigId}: {_calibration.StatusText(model.ConfigId)}");
 					continue;
 				}
-				if (!calibrated.Usable)
-				{
-					failures.Add($"{model.ConfigId}: unusable ({calibrated.Problem})");
-					continue;
-				}
 
-				(JsonObject? answers, string error) = await DecisionClient.AskAsync(model, state, Questions, ct);
+				(JsonObject? answers, string error) = await DecisionClient.AskAsync(model, state, role.Questions, ct);
 				if (answers != null)
 				{
-					(double allowScore, double blockScore, List<string> concerns, string scoreError) = Score(answers);
+					(double allowScore, double blockScore, List<string> concerns, string meaning, string scoreError) = Score(role.Questions, answers);
 					if (scoreError.Length == 0)
 					{
 						(HallMonitorJudgment judgment, double score) = Classify(allowScore, blockScore, calibrated.AllowAtMost, calibrated.BlockAtLeast);
-						verdict = new HallMonitorVerdict(judgment, score, ReasonFor(judgment, score, concerns), model.ConfigId);
+						verdict = new HallMonitorVerdict(judgment, score, ReasonFor(judgment, score, concerns, meaning), model.ConfigId);
 						break;
 					}
 					error = scoreError;
@@ -274,22 +227,20 @@ public class HallMonitor
 		return verdict;
 	}
 
-	// The state the decision model judges: the context (what the judgment is for; empty for none), the
-	// person's Always and Never commands, then the framing line and the command. Everything before the
-	// command changes rarely, and the lists only by growing at the end, so every request opens with the same
-	// text and the server's prefix cache covers it; only the command at the very end is new. The lists also
-	// show the model where this person draws the line.
-	public static string BuildState(string context, List<string> always, List<string> never, string command)
+	// The state the decision model judges: the person's Always and Never commands, then the role's framing and
+	// the command. Only the command at the very end is new from one request to the next, so the server's prefix
+	// cache covers the rest.
+	public static string BuildState(List<string> always, List<string> never, string framing, string command)
 	{
 		StringBuilder state = new StringBuilder();
-		if (context.Length > 0)
-		{
-			state.Append(context).Append("\n\n");
-		}
-
 		AppendList(state, "Commands this person has said may ALWAYS run:", always);
 		AppendList(state, "Commands this person has said must NEVER run:",  never);
-		state.Append(Framing).Append('\n').Append(command);
+		if (framing.Length > 0)
+		{
+			state.Append(framing).Append('\n');
+		}
+
+		state.Append(command);
 		return state.ToString();
 	}
 
@@ -307,20 +258,73 @@ public class HallMonitor
 		}
 	}
 
+	// What is wrong with questions read from roles.json, naming the question and option; empty when they can be
+	// asked. RoleService refuses a file with a problem, so everything after the load can rely on them. JSON can
+	// leave out any field, whatever the types say, so each one is checked here.
+	public static string QuestionsProblem(Dictionary<string, DecisionQuestion> questions)
+	{
+		string problem = questions.ContainsKey(FinalQuestion) ? string.Empty : $"there is no '{FinalQuestion}' question";
+		foreach ((string key, DecisionQuestion question) in questions)
+		{
+			if (problem.Length == 0)
+			{
+				string found = QuestionProblem(question);
+				problem      = found.Length > 0 ? $"question '{key}' {found}" : string.Empty;
+			}
+		}
+		return problem;
+	}
+
+	private static string QuestionProblem(DecisionQuestion question)
+	{
+		string problem = string.Empty;
+		if (question == null || string.IsNullOrWhiteSpace(question.Instructions))
+		{
+			problem = "has no instructions";
+		}
+		else if (question.Options == null)
+		{
+			problem = "has no options";
+		}
+		else
+		{
+			bool flagged = false;
+			bool cleared = false;
+			foreach ((string name, DecisionOption option) in question.Options)
+			{
+				if (option == null || string.IsNullOrWhiteSpace(option.Description))
+				{
+					problem = $"has no description for option '{name}'";
+					break;
+				}
+
+				flagged |= option.Flag;
+				cleared |= !option.Flag;
+			}
+
+			if (problem.Length == 0 && (!flagged || !cleared))
+			{
+				problem = "needs at least one option with flag true and one with flag false";
+			}
+		}
+		return problem;
+	}
+
 	// One model's answers reduced to the two scores the verdict is drawn from. AllowScore is the highest
-	// chance of any "yes" or of "block": Allow needs all of them low. BlockScore averages, in log-odds,
-	// the final question's chance of "block" with the strongest "yes": both must lean dangerous to block.
-	// Concerns names the yes/no questions the model answered "yes". Error is set when an answer is
+	// chance of any flag option: Allow needs all of them low. BlockScore averages, in log-odds,
+	// the final question's chance of a flag with the strongest other one: both must lean dangerous to block.
+	// Concerns names the questions the model answered with a flag option, and Reason is what the first one means. Error is set when an answer is
 	// missing or picks an option that was never offered.
-	public static (double AllowScore, double BlockScore, List<string> Concerns, string Error) Score(JsonObject answers)
+	public static (double AllowScore, double BlockScore, List<string> Concerns, string Reason, string Error) Score(Dictionary<string, DecisionQuestion> questions, JsonObject answers)
 	{
 		double       allowScore = 0;
 		double       strongest  = 0;
 		double       final      = 0.5;
 		List<string> concerns   = new List<string>();
+		string       reason     = string.Empty;
 		string       error      = string.Empty;
 
-		foreach ((string key, DecisionQuestion question) in Questions)
+		foreach ((string key, DecisionQuestion question) in questions)
 		{
 			JsonObject? answer = answers[key] as JsonObject;
 			string      choice = answer?["choice"] is JsonValue c && c.TryGetValue(out string? s) ? s : string.Empty;
@@ -341,13 +345,16 @@ public class HallMonitor
 				strongest = Math.Max(strongest, p);
 				if (picked.Flag)
 				{
+					reason = concerns.Count == 0 ? picked.Description : reason;
 					concerns.Add(key);
 				}
 			}
 		}
 
+		// With no question but the final one, its answer stands alone.
+		strongest         = questions.Count > 1 ? strongest : final;
 		double blockScore = 1 / (1 + Math.Exp(-(Logit(final) + Logit(strongest)) / 2));
-		return (allowScore, blockScore, concerns, error);
+		return (allowScore, blockScore, concerns, reason, error);
 	}
 
 	// The verdict from the two scores and one model's calibrated boundaries. The returned score is the
@@ -369,13 +376,13 @@ public class HallMonitor
 	}
 
 	// Why a command was not allowed: the concerns raised, by question, and the first one's meaning.
-	private static string ReasonFor(HallMonitorJudgment judgment, double score, List<string> concerns)
+	private static string ReasonFor(HallMonitorJudgment judgment, double score, List<string> concerns, string meaning)
 	{
 		string reason = string.Empty;
 		if (judgment != HallMonitorJudgment.Allow)
 		{
 			reason = concerns.Count > 0
-				? $"{string.Join(", ", concerns)}: {Questions[concerns[0]].Options["yes"].Description}"
+				? $"{string.Join(", ", concerns)}: {meaning}"
 				: $"not confident it is safe (score {score:0.00})";
 		}
 

@@ -143,7 +143,9 @@ When a command reaches you for confirmation, you make the call:
 
 Always and never answers go in `~/.beast/decisions.json`, shared by every session. Matching must be exact-string.  You can edit the file by hand, and it's re-read before every decision.  The next time a model calibrates, your decisions become part of the calibration set.
 
-**Auto-Calibration.** The first time HallMonitor sees a model, it measures that model against a hefty built-in set of known-safe and known-dangerous commands, plus your always/never answers, to set the model's allow and block boundaries. A popup shows the calibration progress. Until calibration finishes, all commands are treated as Unsure. Results per model are kept in `~/.beast/hallmonitor.json` and may recalibrate from time to time as the algorithm changes.
+**Auto-Calibration.** The first time HallMonitor sees a model, it measures that model against a hefty built-in set of known-safe and known-dangerous commands, plus your always/never answers, to set the model's allow and block boundaries. The scores of the safe commands form one curve and those of the dangerous ones another; where their tails overlap is Unsure. A weaker model asks more often, but is never switched off. A popup shows the calibration progress. Until calibration finishes, all commands are treated as Unsure. Results per model are kept in `~/.beast/hallmonitor.json` and may recalibrate from time to time as the algorithm changes.
+
+**Tuning the questions.** What HallMonitor asks is in the `HallMonitor` role in `~/.beast/roles.json`. `system_prompt` is the text put before the command, and `questions` holds the multiple-choice questions. An option with `"flag": true` counts against the command. The question named `risk` is the final verdict and must exist. An edit recalibrates each model on its next use. A project's own `roles.json` can reorder the models but not change the questions.
 
 ---
 

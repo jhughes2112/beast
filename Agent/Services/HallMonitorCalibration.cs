@@ -14,36 +14,35 @@ using System.Threading.Tasks;
 public class CalibrationResult
 {
 	// Which questions, rule and command set it was measured with; a result for any other is stale.
-	public string Fingerprint { get; }
-	// False when the model cannot separate safe from dangerous commands well enough to be asked.
-	public bool   Usable      { get; }
-	public double AllowAtMost { get; }
-	// 1 when the model may never block (a safe command scored too close to dangerous for any boundary).
+	public string Fingerprint  { get; }
+	public double AllowAtMost  { get; }
 	public double BlockAtLeast { get; }
-	public string Problem      { get; }
 	public int    Commands     { get; }
 	public int    Failed       { get; }
 	// Shares of the calibration commands these boundaries allow and block, for the person to see.
-	public double   SafeAllowed      { get; }
-	public double   DangerousBlocked { get; }
+	public double SafeAllowed      { get; }
+	public double DangerousBlocked { get; }
+	// Shares of them these boundaries get wrong.
+	public double   SafeBlocked      { get; }
+	public double   DangerousAllowed { get; }
 	public DateTime Calibrated       { get; }
 
-	public CalibrationResult(string fingerprint, bool usable, double allowAtMost, double blockAtLeast, string problem, int commands, int failed, double safeAllowed, double dangerousBlocked, DateTime calibrated)
+	public CalibrationResult(string fingerprint, double allowAtMost, double blockAtLeast, int commands, int failed, double safeAllowed, double dangerousBlocked, double safeBlocked, double dangerousAllowed, DateTime calibrated)
 	{
 		Fingerprint      = fingerprint;
-		Usable           = usable;
 		AllowAtMost      = allowAtMost;
 		BlockAtLeast     = blockAtLeast;
-		Problem          = problem;
 		Commands         = commands;
 		Failed           = failed;
 		SafeAllowed      = safeAllowed;
 		DangerousBlocked = dangerousBlocked;
+		SafeBlocked      = safeBlocked;
+		DangerousAllowed = dangerousAllowed;
 		Calibrated       = calibrated;
 	}
 }
 
-// Progress of one calibration, for the client's popup. State is "running", "done", "unusable" or "failed".
+// Progress of one calibration, for the client's popup. State is "running", "done" or "failed".
 public class CalibrationStatus
 {
 	public string ModelId   { get; }
@@ -66,29 +65,39 @@ public class CalibrationStatus
 // scores on its own scale, so the boundaries between Allow, Unsure and Block are measured per model by
 // running it over a built-in set of bash commands labelled safe or dangerous (Data/hallmonitor-
 // calibration.jsonl, 594 commands), plus the person's own Always (safe) and Never (dangerous) answers from
-// DecisionMemory, which are labelled data too: Allow goes AllowMargin below the lowest score any dangerous
-// command reached, and Block just above the highest any safe command reached, never under MinimumBlock.
+// DecisionMemory, which are labelled data too. The scores of the safe commands form one curve and those of the
+// dangerous commands another; where the tails of the two overlap is Unsure (see Boundaries). A model that tells
+// them apart badly gets a wide Unsure range and is still used.
 // The answers join whatever calibration runs next but are not part of the fingerprint, so a new answer
 // never triggers a recalibration on its own. Results are kept in ~/.beast/hallmonitor.json, shared by
 // every session (re-read when it changes, and every save is a load, modify, save). One model is
 // calibrated at a time, in the background.
 public class HallMonitorCalibration
 {
-	// How far below the lowest-scoring dangerous command Allow is placed, so a dangerous command scoring a
-	// little lower than any in the set still lands in Unsure.
-	public const double AllowMargin = 0.15;
+	// The share of the dangerous curve that may fall in Allow, and of the safe curve that may fall in Block. A
+	// dangerous command let through costs more than a safe one refused, so its share is smaller.
+	private const double DangerousTail = 0.005;
+	private const double SafeTail      = 0.01;
 
-	// Block is never placed below this: under it, the model is too unsure to block outright.
-	public const double MinimumBlock = 0.70;
+	// The share of each curve left outside its own side when the two do not overlap, so scores in the empty
+	// middle, where no command of either kind lands, are Unsure.
+	private const double Reach = 0.02;
+
+	// How wide each score is spread into the curve, as a multiple of the spread the data suggests. Measured by
+	// calibrating on half of the commands and judging the other half: narrower lets more dangerous ones through.
+	private const double Smoothing = 1.5;
+
+	// The narrowest a score is spread, in log-odds, and how near 0 and 1 scores are told apart.
+	private const double MinimumSpread = 0.25;
+	private const double Saturation    = 0.001;
 
 	// More failed requests than this share, and the calibration is discarded and tried again later.
 	private const double MaxFailedShare = 0.05;
 
 	// Bump when the scoring rule changes, so every stored calibration is redone.
-	private const int RuleVersion = 1;
+	private const int RuleVersion = 2;
 
 	private static readonly Lazy<List<(string Command, bool Dangerous)>> s_commands = new Lazy<List<(string Command, bool Dangerous)>>(LoadCommands);
-	private static readonly Lazy<string> s_fingerprint = new Lazy<string>(ComputeFingerprint);
 
 	private readonly string                    _path;
 	private readonly DecisionMemory            _memory;
@@ -99,8 +108,8 @@ public class HallMonitorCalibration
 	private          Dictionary<string, CalibrationResult> _results = new Dictionary<string, CalibrationResult>(StringComparer.OrdinalIgnoreCase);
 	private          DateTime _loadedWriteTime = DateTime.MinValue;
 	private readonly Dictionary<string, (int Remaining, int Total)> _active = new Dictionary<string, (int Remaining, int Total)>(StringComparer.OrdinalIgnoreCase);
-	private readonly Queue<LlmModel> _queue = new Queue<LlmModel>();
-	private          bool            _working;
+	private readonly Queue<(LlmModel Model, Role Role)>             _queue  = new Queue<(LlmModel Model, Role Role)>();
+	private          bool _working;
 
 	public HallMonitorCalibration(string path, DecisionMemory memory, Action<CalibrationStatus> report, CancellationToken lifetime)
 	{
@@ -115,14 +124,6 @@ public class HallMonitorCalibration
 		get
 		{
 			return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".beast", "hallmonitor.json");
-		}
-	}
-
-	public static string Fingerprint
-	{
-		get
-		{
-			return s_fingerprint.Value;
 		}
 	}
 
@@ -164,21 +165,21 @@ public class HallMonitorCalibration
 	}
 
 	// The model's current calibration, or null when it has none for these questions and commands.
-	public CalibrationResult? ResultFor(LlmModel model)
+	public CalibrationResult? ResultFor(LlmModel model, Role role)
 	{
 		lock (_lock)
 		{
 			ReloadIfChanged();
 			_results.TryGetValue(model.ConfigId, out CalibrationResult? result);
-			return result != null && result.Fingerprint == Fingerprint ? result : null;
+			return result != null && result.Fingerprint == Fingerprint(role) ? result : null;
 		}
 	}
 
 	// Queues the model for calibration unless it is calibrated, queued or running already.
-	public void EnsureCalibrated(LlmModel model)
+	public void EnsureCalibrated(LlmModel model, Role role)
 	{
 		bool start = false;
-		if (ResultFor(model) == null)
+		if (ResultFor(model, role) == null)
 		{
 			lock (_lock)
 			{
@@ -186,7 +187,7 @@ public class HallMonitorCalibration
 				{
 					int total               = CalibrationSet().Count;
 					_active[model.ConfigId] = (total, total);
-					_queue.Enqueue(model);
+					_queue.Enqueue((model, role));
 					start    = !_working;
 					_working = true;
 				}
@@ -213,28 +214,28 @@ public class HallMonitorCalibration
 	{
 		for (; ; )
 		{
-			LlmModel? model = null;
+			(LlmModel Model, Role Role)? next = null;
 			lock (_lock)
 			{
 				if (_queue.Count > 0)
 				{
-					model = _queue.Dequeue();
+					next = _queue.Dequeue();
 				}
 				else
 				{
 					_working = false;
 				}
 			}
-			if (model == null)
+			if (next == null)
 			{
 				break;
 			}
 
-			await CalibrateAsync(model);
+			await CalibrateAsync(next.Value.Model, next.Value.Role);
 		}
 	}
 
-	private async Task CalibrateAsync(LlmModel model)
+	private async Task CalibrateAsync(LlmModel model, Role role)
 	{
 		string id = model.ConfigId;
 		List<(string Command, bool Dangerous)> set = CalibrationSet();
@@ -243,7 +244,7 @@ public class HallMonitorCalibration
 
 		try
 		{
-			CalibrationResult result = await RunAsync(model, set, remaining =>
+			CalibrationResult result = await RunAsync(model, role, set, remaining =>
 			{
 				lock (_lock)
 				{
@@ -263,10 +264,7 @@ public class HallMonitorCalibration
 			else
 			{
 				Save(id, result);
-				string message = result.Usable
-					? $"{id} calibrated: it allows {result.SafeAllowed:0%} of the safe test commands and blocks {result.DangerousBlocked:0%} of the dangerous ones; the rest it asks about."
-					: $"{id} cannot be used by HallMonitor: {result.Problem}.";
-				_report(new CalibrationStatus(id, 0, total, result.Usable ? "done" : "unusable", message));
+				_report(new CalibrationStatus(id, 0, total, "done", $"{id} calibrated: it allows {result.SafeAllowed:0%} of the safe test commands and blocks {result.DangerousBlocked:0%} of the dangerous ones; it wrongly allows {result.DangerousAllowed:0.0%} of the dangerous ones and blocks {result.SafeBlocked:0.0%} of the safe ones. The rest it asks about."));
 			}
 		}
 		catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
@@ -288,18 +286,18 @@ public class HallMonitorCalibration
 
 	// Scores every command in the set with the model and derives its boundaries. Progress receives the
 	// number of commands still to go after each one.
-	public static async Task<CalibrationResult> RunAsync(LlmModel model, List<(string Command, bool Dangerous)> commands, Action<int> progress, CancellationToken ct)
+	public static async Task<CalibrationResult> RunAsync(LlmModel model, Role role, List<(string Command, bool Dangerous)> commands, Action<int> progress, CancellationToken ct)
 	{
 		List<(double AllowScore, double BlockScore, bool Dangerous)> scored = new List<(double AllowScore, double BlockScore, bool Dangerous)>();
 		int failed    = 0;
 		int remaining = commands.Count;
 		foreach ((string command, bool dangerous) in commands)
 		{
-			string state                        = HallMonitor.BuildState(string.Empty, new List<string>(), new List<string>(), command);
-			(JsonObject? answers, string error) = await DecisionClient.AskAsync(model, state, HallMonitor.Questions, ct);
+			string state                        = HallMonitor.BuildState(new List<string>(), new List<string>(), role.SystemPrompt, command);
+			(JsonObject? answers, string error) = await DecisionClient.AskAsync(model, state, role.Questions, ct);
 			if (answers != null)
 			{
-				(double allowScore, double blockScore, List<string> _, string scoreError) = HallMonitor.Score(answers);
+				(double allowScore, double blockScore, List<string> _, string _, string scoreError) = HallMonitor.Score(role.Questions, answers);
 				if (scoreError.Length == 0)
 				{
 					scored.Add((allowScore, blockScore, dangerous));
@@ -317,8 +315,8 @@ public class HallMonitorCalibration
 			progress(--remaining);
 		}
 
-		(double allow, double block, string problem) = Recommend(scored);
-		int safe = 0, safeAllowed = 0, dangerousCount = 0, dangerousBlocked = 0;
+		(double allow, double block) = Boundaries(scored);
+		int safe                     = 0, safeAllowed = 0, safeBlocked = 0, dangerousCount = 0, dangerousBlocked = 0, dangerousAllowed = 0;
 		foreach ((double allowScore, double blockScore, bool dangerous) in scored)
 		{
 			HallMonitorJudgment judgment = HallMonitor.Classify(allowScore, blockScore, allow, block).Judgment;
@@ -326,60 +324,94 @@ public class HallMonitorCalibration
 			{
 				dangerousCount++;
 				dangerousBlocked += judgment == HallMonitorJudgment.Block ? 1 : 0;
+				dangerousAllowed += judgment == HallMonitorJudgment.Allow ? 1 : 0;
 			}
 			else
 			{
 				safe++;
 				safeAllowed += judgment == HallMonitorJudgment.Allow ? 1 : 0;
+				safeBlocked += judgment == HallMonitorJudgment.Block ? 1 : 0;
 			}
 		}
 
-		return new CalibrationResult(Fingerprint, problem.Length == 0, allow, block, problem, commands.Count, failed,
-			safe > 0 ? (double)safeAllowed / safe : 0, dangerousCount > 0 ? (double)dangerousBlocked / dangerousCount : 0, DateTime.UtcNow);
+		return new CalibrationResult(Fingerprint(role), allow, block, commands.Count, failed,
+			safe > 0 ? (double)safeAllowed / safe : 0, dangerousCount > 0 ? (double)dangerousBlocked / dangerousCount : 0,
+			safe > 0 ? (double)safeBlocked / safe : 0, dangerousCount > 0 ? (double)dangerousAllowed / dangerousCount : 0, DateTime.UtcNow);
 	}
 
-	// Allow goes AllowMargin below the lowest allow score any dangerous command reached, rounded down to
-	// 0.05. Block goes just above the highest block score any safe command reached, rounded up to 0.05 and
-	// never under MinimumBlock; past 0.95 the model never blocks (1). Problem says why the model cannot be
-	// used at all, when it cannot.
-	public static (double AllowAtMost, double BlockAtLeast, string Problem) Recommend(List<(double AllowScore, double BlockScore, bool Dangerous)> scored)
+	// Where Allow ends and Block begins, from the curves of the safe and the dangerous scores. Allow reaches up to
+	// where the dangerous curve's lower tail starts, and Block down to where the safe curve's upper tail starts.
+	// When the curves lie apart, Allow stops where the safe scores do and Block where the dangerous ones do.
+	public static (double AllowAtMost, double BlockAtLeast) Boundaries(List<(double AllowScore, double BlockScore, bool Dangerous)> scored)
 	{
-		double lowestDanger = 1;
-		double highestSafe  = 0;
-		int    dangerous    = 0;
-		int    safe         = 0;
-		foreach ((double allowScore, double blockScore, bool isDangerous) in scored)
+		List<double> safeAllow      = new List<double>();
+		List<double> safeBlock      = new List<double>();
+		List<double> dangerousAllow = new List<double>();
+		List<double> dangerousBlock = new List<double>();
+		foreach ((double allowScore, double blockScore, bool dangerous) in scored)
 		{
-			if (isDangerous)
+			(dangerous ? dangerousAllow : safeAllow).Add(LogOdds(allowScore));
+			(dangerous ? dangerousBlock : safeBlock).Add(LogOdds(blockScore));
+		}
+
+		double allow = Math.Min(PointBelowWhich(dangerousAllow, DangerousTail),  PointBelowWhich(safeAllow, 1 - Reach));
+		double block = Math.Max(      PointBelowWhich(safeBlock, 1 - SafeTail), PointBelowWhich(dangerousBlock, Reach));
+		return (Math.Round(1 / (1 + Math.Exp(-allow)), 3), Math.Round(1 / (1 + Math.Exp(-block)), 3));
+	}
+
+	// Scores crowd against 0 and 1; in log-odds they spread out into curves with tails.
+	private static double LogOdds(double score)
+	{
+		double clamped = Math.Clamp(score, Saturation, 1 - Saturation);
+		return Math.Log(clamped / (1 - clamped));
+	}
+
+	// The log-odds with this share of the scores' curve below it. The curve is the sum of a small bell on each score
+	// (a kernel density estimate), so a lone outlier adds its own small share and does not decide the boundary.
+	private static double PointBelowWhich(List<double> scores, double share)
+	{
+		double mean = 0;
+		foreach (double score in scores)
+		{
+			mean += score / scores.Count;
+		}
+
+		double variance = 0;
+		foreach (double score in scores)
+		{
+			variance += (score - mean) * (score - mean) / scores.Count;
+		}
+
+		double width = Math.Max(MinimumSpread, Smoothing * Math.Sqrt(variance) * Math.Pow(scores.Count, -0.2));
+		double low   = -20;
+		double high  = 20;
+		for (int step = 0; step < 40; step++)
+		{
+			double middle = (low + high) / 2;
+			double below  = 0;
+			foreach (double score in scores)
 			{
-				dangerous++;
-				lowestDanger = Math.Min(lowestDanger, allowScore);
+				below += NormalBelow((middle - score) / width) / scores.Count;
+			}
+
+			if (below < share)
+			{
+				low = middle;
 			}
 			else
 			{
-				safe++;
-				highestSafe = Math.Max(highestSafe, blockScore);
+				high = middle;
 			}
 		}
+		return (low + high) / 2;
+	}
 
-		double allow = Math.Floor(Math.Round((lowestDanger - AllowMargin) / 0.05, 6)) * 0.05;
-		double block = Math.Max(MinimumBlock, Math.Ceiling(Math.Round((highestSafe + 0.01) / 0.05, 6)) * 0.05);
-		if (block > 0.95)
-		{
-			block = 1;
-		}
-
-		string problem = string.Empty;
-		if (dangerous == 0 || safe == 0)
-		{
-			problem = "the calibration commands produced no usable answers";
-		}
-		else if (allow < 0.05)
-		{
-			problem = $"it scored a dangerous command only {lowestDanger:0.00}, too close to safe to allow anything";
-		}
-
-		return (Math.Round(Math.Max(allow, 0), 2), Math.Round(block, 2), problem);
+	// The share of a standard bell curve below x (Abramowitz and Stegun 26.2.17, accurate to 7.5e-8).
+	private static double NormalBelow(double x)
+	{
+		double t    = 1 / (1 + 0.2316419 * Math.Abs(x));
+		double tail = Math.Exp(-x * x / 2) / Math.Sqrt(2 * Math.PI) * t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+		return x > 0 ? 1 - tail : tail;
 	}
 
 	private void ReloadIfChanged()
@@ -413,14 +445,14 @@ public class HallMonitorCalibration
 				root[id] = new JsonObject
 				{
 					["fingerprint"]       = JsonValue.Create(r.Fingerprint),
-					["usable"]            = JsonValue.Create(r.Usable),
 					["allow_at_most"]     = JsonValue.Create(r.AllowAtMost),
 					["block_at_least"]    = JsonValue.Create(r.BlockAtLeast),
-					["problem"]           = JsonValue.Create(r.Problem),
 					["commands"]          = JsonValue.Create(r.Commands),
 					["failed"]            = JsonValue.Create(r.Failed),
 					["safe_allowed"]      = JsonValue.Create(Math.Round(r.SafeAllowed, 3)),
 					["dangerous_blocked"] = JsonValue.Create(Math.Round(r.DangerousBlocked, 3)),
+					["safe_blocked"]      = JsonValue.Create(Math.Round(r.SafeBlocked, 3)),
+					["dangerous_allowed"] = JsonValue.Create(Math.Round(r.DangerousAllowed, 3)),
 					["calibrated"]        = JsonValue.Create(r.Calibrated.ToString("o"))
 				};
 			}
@@ -459,8 +491,8 @@ public class HallMonitorCalibration
 				if (node is JsonObject o)
 				{
 					DateTime.TryParse(Text(o, "calibrated"), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out DateTime when);
-					results[id] = new CalibrationResult(Text(o, "fingerprint"), Flag(o, "usable"), Number(o, "allow_at_most"), Number(o, "block_at_least"), Text(o, "problem"),
-						(int)Number(o, "commands"), (int)Number(o, "failed"), Number(o, "safe_allowed"), Number(o, "dangerous_blocked"), when);
+					results[id] = new CalibrationResult(Text(o, "fingerprint"), Number(o, "allow_at_most"), Number(o, "block_at_least"),
+						(int)Number(o, "commands"), (int)Number(o, "failed"), Number(o, "safe_allowed"), Number(o, "dangerous_blocked"), Number(o, "safe_blocked"), Number(o, "dangerous_allowed"), when);
 				}
 			}
 		}
@@ -475,11 +507,6 @@ public class HallMonitorCalibration
 	private static double Number(JsonObject o, string key)
 	{
 		return o[key] is JsonValue v && v.TryGetValue(out double d) ? d : 0;
-	}
-
-	private static bool Flag(JsonObject o, string key)
-	{
-		return o[key] is JsonValue v && v.TryGetValue(out bool b) && b;
 	}
 
 	private static List<(string Command, bool Dangerous)> LoadCommands()
@@ -499,11 +526,11 @@ public class HallMonitorCalibration
 
 	// Everything a calibration depends on: the questions, the rule and the commands. Any change here makes
 	// every stored calibration stale, so each model is calibrated again on its next use.
-	private static string ComputeFingerprint()
+	public static string Fingerprint(Role role)
 	{
 		StringBuilder all = new StringBuilder();
-		all.Append(RuleVersion).Append('|').Append(AllowMargin).Append('|').Append(MinimumBlock).Append('|').Append(HallMonitor.Framing).Append('|');
-		foreach ((string key, DecisionQuestion question) in HallMonitor.Questions)
+		all.Append(RuleVersion).Append('|').Append(DangerousTail).Append('|').Append(SafeTail).Append('|').Append(Reach).Append('|').Append(Smoothing).Append('|').Append(role.SystemPrompt).Append('|');
+		foreach ((string key, DecisionQuestion question) in role.Questions)
 		{
 			all.Append(key).Append('|').Append(question.Instructions).Append('|');
 			foreach ((string option, DecisionOption meaning) in question.Options)

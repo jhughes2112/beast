@@ -3,16 +3,20 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 
 
-// One question for a decision model, sent as a System One "choice" question.
+// One question for a decision model, sent as a System One "choice" question. Written in roles.json and
+// validated when that is read (HallMonitor.QuestionsProblem).
 public class DecisionQuestion
 {
+	[JsonPropertyName("instructions")]
 	public string Instructions { get; }
 
 	// Option name → what it means. The model returns a probability for each.
+	[JsonPropertyName("options")]
 	public Dictionary<string, DecisionOption> Options { get; }
 
 	public DecisionQuestion(string instructions, Dictionary<string, DecisionOption> options)
@@ -24,10 +28,12 @@ public class DecisionQuestion
 
 public class DecisionOption
 {
+	[JsonPropertyName("description")]
 	public string Description { get; }
 
 	// True when choosing this option flags the text (for HallMonitor: a reason to block the command). A
 	// question's chance of flagging is the summed probability of its flag options.
+	[JsonPropertyName("flag")]
 	public bool Flag { get; }
 
 	public DecisionOption(string description, bool flag)
@@ -82,7 +88,7 @@ public static class DecisionClient
 		{
 			using HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, model.Endpoint);
 			req.Content                  = new StringContent(BuildRequest(model.Config.Id, state, questions).ToJsonString(), Encoding.UTF8, "application/json");
-			if (!string.IsNullOrEmpty(model.ApiKey))
+			if (model.ApiKey.Length > 0)
 			{
 				req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {model.ApiKey}");
 			}
