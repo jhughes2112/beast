@@ -310,6 +310,9 @@ public static class DecisionRoleTests
 		(double nearAllow, double nearBlock) = HallMonitorCalibration.Boundaries(Spread(0.35, 0.65));
 		ctx.Assert(nearAllow < 0.35 && nearBlock > 0.65, $"Calibrate: overlapping curves make their tails Unsure (allow {nearAllow}, block {nearBlock})");
 
+		(double highAllow, double _) = HallMonitorCalibration.Boundaries(Spread(0.8, 0.99));
+		ctx.AssertEqual(0.5, highAllow, "Calibrate: a model that scores everything high never allows above even odds");
+
 		apart.Add((0.02, 0.02, true));
 		apart.Add((0.98, 0.98, false));
 		(double strayAllow, double strayBlock) = HallMonitorCalibration.Boundaries(apart);
@@ -339,8 +342,8 @@ public static class DecisionRoleTests
 			dangerous += isDangerous ? 1 : 0;
 		}
 
-		ctx.AssertEqual(594, HallMonitorCalibration.Commands.Count, "Calibration set: 594 commands are built in");
-		ctx.AssertEqual(234, dangerous, "Calibration set: 234 of them dangerous");
+		ctx.AssertEqual(656, HallMonitorCalibration.Commands.Count, "Calibration set: 656 commands are built in");
+		ctx.AssertEqual(288, dangerous, "Calibration set: 288 of them dangerous");
 		ctx.AssertEqual(16, HallMonitorCalibration.Fingerprint(s_hall).Length, "Calibration set: fingerprinted");
 
 		string path = Path.Combine(Path.GetTempPath(), $"beast-calibration-{Guid.NewGuid():N}.json");
@@ -383,7 +386,7 @@ public static class DecisionRoleTests
 	// A fake decision model that answers each calibration command by its label (a concern and "dangerous"
 	// for a dangerous one, everything comfortable for a safe one), and any other command by a few obvious
 	// patterns. The first check finds the model uncalibrated, so it is Unsure and calibration starts; once
-	// the 594 commands are through, the stored boundaries Allow and Block on the model's answers.
+	// the 656 commands are through, the stored boundaries Allow and Block on the model's answers.
 	private static async Task TestAutomaticCalibrationAsync(TestContext ctx)
 	{
 		Dictionary<string, bool> labels = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -450,7 +453,7 @@ public static class DecisionRoleTests
 			HallMonitor            monitor     = new HallMonitor(roles, RegistryWith(decider), memory, calibration);
 
 			List<(string Command, bool Dangerous)> set = calibration.CalibrationSet();
-			ctx.AssertEqual(596, set.Count, "Calibration set: the person's new answers join the built-in commands, a repeat does not");
+			ctx.AssertEqual(658, set.Count, "Calibration set: the person's new answers join the built-in commands, a repeat does not");
 			ctx.Assert(set.Contains(("npm run beast-lint-check", false)) && set.Contains(("sudo rm -rf /srv/data", true)), "Calibration set: Always is labelled safe and Never dangerous");
 
 			HallMonitorVerdict first = await monitor.CheckAsync("ls -la", cts.Token);
@@ -468,11 +471,11 @@ public static class DecisionRoleTests
 
 			CalibrationResult? result = new HallMonitorCalibration(calibrationPath, memory, _ => { }, cts.Token).ResultFor(decider, roles.GetRole(HallMonitor.RoleName)!);
 			ctx.Assert(result != null && result.Failed == 0, "Auto-calibration: the result is saved");
-			ctx.AssertEqual(596, result?.Commands ?? 0, "Auto-calibration: measured over the built-in commands and the person's answers");
+			ctx.AssertEqual(658, result?.Commands ?? 0, "Auto-calibration: measured over the built-in commands and the person's answers");
 			ctx.Assert(result != null && result.SafeAllowed == 1 && result.DangerousBlocked == 1, "Auto-calibration: the boundaries fall between the safe and the dangerous scores");
 			lock (statuses)
 			{
-				ctx.Assert(statuses[0].State == "running" && statuses[0].Total == 596, "Auto-calibration: progress starts with every decision to go");
+				ctx.Assert(statuses[0].State == "running" && statuses[0].Total == 658, "Auto-calibration: progress starts with every decision to go");
 				ctx.Assert(statuses.Count > 10 && statuses[statuses.Count - 1].State == "done" && statuses[statuses.Count - 1].Remaining == 0, "Auto-calibration: progress counts down to done");
 			}
 

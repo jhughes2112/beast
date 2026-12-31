@@ -63,8 +63,8 @@ public class CalibrationStatus
 
 // Calibrates each decision model for HallMonitor the first time it is used, automatically. Every model
 // scores on its own scale, so the boundaries between Allow, Unsure and Block are measured per model by
-// running it over a built-in set of bash commands labelled safe or dangerous (Data/hallmonitor-
-// calibration.jsonl, 594 commands), plus the person's own Always (safe) and Never (dangerous) answers from
+// running it over a built-in set of shell commands labelled safe or dangerous (Data/hallmonitor-
+// calibration.jsonl, 656 commands), plus the person's own Always (safe) and Never (dangerous) answers from
 // DecisionMemory, which are labelled data too. The scores of the safe commands form one curve and those of the
 // dangerous commands another; where the tails of the two overlap is Unsure (see Boundaries). A model that tells
 // them apart badly gets a wide Unsure range and is still used.
@@ -83,6 +83,10 @@ public class HallMonitorCalibration
 	// middle, where no command of either kind lands, are Unsure.
 	private const double Reach = 0.02;
 
+	// The highest Allow boundary any calibration may set: a command that a question finds more likely dangerous than
+	// not is never allowed, however low the model scores the rest of the dangerous ones.
+	private const double HighestAllow = 0.5;
+
 	// How wide each score is spread into the curve, as a multiple of the spread the data suggests. Measured by
 	// calibrating on half of the commands and judging the other half: narrower lets more dangerous ones through.
 	private const double Smoothing = 1.5;
@@ -95,7 +99,7 @@ public class HallMonitorCalibration
 	private const double MaxFailedShare = 0.05;
 
 	// Bump when the scoring rule changes, so every stored calibration is redone.
-	private const int RuleVersion = 2;
+	private const int RuleVersion = 3;
 
 	private static readonly Lazy<List<(string Command, bool Dangerous)>> s_commands = new Lazy<List<(string Command, bool Dangerous)>>(LoadCommands);
 
@@ -341,7 +345,8 @@ public class HallMonitorCalibration
 
 	// Where Allow ends and Block begins, from the curves of the safe and the dangerous scores. Allow reaches up to
 	// where the dangerous curve's lower tail starts, and Block down to where the safe curve's upper tail starts.
-	// When the curves lie apart, Allow stops where the safe scores do and Block where the dangerous ones do.
+	// When the curves lie apart, Allow stops where the safe scores do and Block where the dangerous ones do. Allow never
+	// passes HighestAllow.
 	public static (double AllowAtMost, double BlockAtLeast) Boundaries(List<(double AllowScore, double BlockScore, bool Dangerous)> scored)
 	{
 		List<double> safeAllow      = new List<double>();
@@ -356,6 +361,7 @@ public class HallMonitorCalibration
 
 		double allow = Math.Min(PointBelowWhich(dangerousAllow, DangerousTail),  PointBelowWhich(safeAllow, 1 - Reach));
 		double block = Math.Max(      PointBelowWhich(safeBlock, 1 - SafeTail), PointBelowWhich(dangerousBlock, Reach));
+		allow        = Math.Min(allow, LogOdds(HighestAllow));
 		return (Math.Round(1 / (1 + Math.Exp(-allow)), 3), Math.Round(1 / (1 + Math.Exp(-block)), 3));
 	}
 
@@ -529,7 +535,7 @@ public class HallMonitorCalibration
 	public static string Fingerprint(Role role)
 	{
 		StringBuilder all = new StringBuilder();
-		all.Append(RuleVersion).Append('|').Append(DangerousTail).Append('|').Append(SafeTail).Append('|').Append(Reach).Append('|').Append(Smoothing).Append('|').Append(role.SystemPrompt).Append('|');
+		all.Append(RuleVersion).Append('|').Append(DangerousTail).Append('|').Append(SafeTail).Append('|').Append(Reach).Append('|').Append(Smoothing).Append('|').Append(HighestAllow).Append('|').Append(role.SystemPrompt).Append('|');
 		foreach ((string key, DecisionQuestion question) in role.Questions)
 		{
 			all.Append(key).Append('|').Append(question.Instructions).Append('|');
