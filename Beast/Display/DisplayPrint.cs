@@ -8,9 +8,13 @@ using System.Threading.Tasks;
 // the last Output of the followed conversation after the prompt, written when the run ends. Errors and alerts go
 // to stderr as they arrive, and with --verbose every message does. A question takes its default answer, and a
 // host command HallMonitor was unsure about is refused. The run ends once the prompt is answered and no session
-// shows busy (a turn, a process or a delegate's work out); with no answer the exit code is 1.
+// shows busy (a turn, a process or a delegate's work out). A failure of Beast itself exits with 1.
 public class DisplayPrint : IDisplay
 {
+	// Exit codes: the model failed with no other model to take over, and the model ended its turn without a text.
+	public const int ExitModelFailed = 2;
+	public const int ExitNoAnswer    = 3;
+
 	private readonly ClientLog           _log;
 	private          Action?             _frameDrain;
 	private          Func<string, Task>? _sendAsync;
@@ -27,6 +31,9 @@ public class DisplayPrint : IDisplay
 	private int     _promptSlot = -1;
 	private bool    _answered;
 	private string? _answer;
+
+	// The alert that stopped the followed conversation: its models all failed. An Output after it means another model went on.
+	private string? _modelFailure;
 
 	public DisplayPrint(ClientLog log)
 	{
@@ -54,7 +61,12 @@ public class DisplayPrint : IDisplay
 				_answered = true;
 				if (type == FrameType.Output && content.Length > 0)
 				{
-					_answer = content;
+					_answer       = content;
+					_modelFailure = null;
+				}
+				else if (type == FrameType.Alert)
+				{
+					_modelFailure = content;
 				}
 			}
 		}
@@ -138,8 +150,14 @@ public class DisplayPrint : IDisplay
 		{
 		}
 
-		int exitCode = 1;
-		if (_answer != null)
+		// What the model wrote before it failed is no answer, so stdout stays empty.
+		int exitCode = ExitNoAnswer;
+		if (_modelFailure != null)
+		{
+			_log.Error($"[beast] The model failed: {_modelFailure}");
+			exitCode = ExitModelFailed;
+		}
+		else if (_answer != null)
 		{
 			Console.Out.WriteLine(_answer);
 			Console.Out.Flush();

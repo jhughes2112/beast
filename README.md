@@ -194,6 +194,13 @@ beast --worktree none /p "Summarize the architecture"
 
 `--worktree` skips the session menu and opens or creates the specific worktree session. `none` means use this folder's most recently used bare session, which is also what a non-interactive run without `--worktree` does. Dash and slash are interchangeable on the command line.  For passing in prompts, `-p` must come last because anything after it is passed in as the prompt for convenience.
 
+The exit code of a `-p` run says how it ended:
+
+- `0`: the model answered. The answer is on stdout.
+- `1`: Beast itself failed, such as when the agent container did not start.
+- `2`: the model failed and no other model could take over, such as on a timeout, a server error or a bad API key. The reason is on stderr, and stdout is empty.
+- `3`: the model ended its turn without an answer.
+
 For benchmarks, `beast --stats -p "..."` ends stderr with one line, whatever the exit code. A run that fails part way, such as on a provider's 529 or 400, reports the work done before it stopped; a run that fails before the agent starts reports zeros. Without `--stats` no such line is written:
 
 ```

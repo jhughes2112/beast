@@ -157,6 +157,7 @@ public class Program
 			TitleBarTests.Test(ctx);
 			VtKeysTests.Test(ctx);
 			ContainerCliTests.Test(ctx);
+			DisplayPrintTests.Test(ctx);
 			Console.WriteLine($"=== Beast Tests: {ctx.Passed} passed, {ctx.Failed} failed ===");
 			return ctx.Failed > 0 ? 1 : 0;
 		}
@@ -716,7 +717,8 @@ public class Program
 		Console.WriteLine("  -p <text>         Run unattended: everything after -p is the prompt, sent to a fresh session in this folder that is");
 		Console.WriteLine("                    deleted when the run ends, so no history is kept. No screen is drawn, unsure host commands are");
 		Console.WriteLine("                    refused, and Beast exits once nothing is left running. Stdout gets only the last answer; errors go");
-		Console.WriteLine("                    to stderr and the exit code is 1 when there is no answer. Ctrl+C stops it. Not with --worktree.");
+		Console.WriteLine("                    to stderr. Ctrl+C stops it. Not with --worktree. Exit codes: 0 answered, 1 Beast failed, 2 the model failed,");
+		Console.WriteLine("                    3 the model ended without an answer.");
 		Console.WriteLine("  --model <id>      Run every conversation, subagents included, on that model alone, whatever the roles say;");
 		Console.WriteLine("                    no fallback to another model, and /model cannot change it");
 		Console.WriteLine("  --worktree <name> Start (or make) that worktree session of this repository, without the menu; none for this folder's latest bare session");
