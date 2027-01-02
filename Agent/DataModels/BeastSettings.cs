@@ -154,7 +154,7 @@ public class AutoModelConfig
 	[JsonPropertyName("maxImages")]
 	public int MaxImages { get; set; } = 0;
 
-	// 0 = the default (see ModelConfig.RequestTimeoutSeconds). Raise for a machine that needs over an hour a turn.
+	// 0 = the default (see ModelConfig.RequestTimeoutSeconds). Raise for a machine that needs over an hour to its first output.
 	[JsonPropertyName("requestTimeoutSeconds")]
 	public int RequestTimeoutSeconds { get; set; } = 0;
 
@@ -285,10 +285,8 @@ public class ModelConfig
 	[JsonPropertyName("retainReasoning")]
 	public bool RetainReasoning { get; set; } = true;
 
-	// The ceiling on one request to this model, in seconds; 0 = the default (an hour, see
-	// ProtocolHelpers.RequestTimeoutSeconds). Silence is never the limit: a healthy connection is waited
-	// on however long the server goes quiet, and keepalive finds a dead one. This only bounds a server
-	// that is alive but stuck. Raise it for a machine that can legitimately need longer for one turn.
+	// How long this model may take to its first output, in seconds; 0 = the default, an hour. It covers the prefill and a wait
+	// behind other requests. Once output has begun, 600 s of silence ends the request, or this value when it is shorter.
 	[JsonPropertyName("requestTimeoutSeconds")]
 	public int RequestTimeoutSeconds { get; set; } = 0;
 

@@ -201,6 +201,10 @@ The exit code of a `-p` run says how it ended:
 - `2`: the model failed and no other model could take over, such as on a timeout, a server error or a bad API key. The reason is on stderr, and stdout is empty.
 - `3`: the model ended its turn without an answer.
 
+A turn that holds only thinking is not the end. Beast keeps the thinking, tells the model to continue, and asks up to 3 more times.
+
+A model request fails when the model sends nothing while its turn waits for output. The first output may take an hour, which covers a long prefill; `requestTimeoutSeconds` in the model's settings changes that. Once output has begun, the limit is 600 s. Tool calls and subagents do not count: each tool call has its own timeout.
+
 For benchmarks, `beast --stats -p "..."` ends stderr with one line, whatever the exit code. A run that fails part way, such as on a provider's 529 or 400, reports the work done before it stopped; a run that fails before the agent starts reports zeros. Without `--stats` no such line is written:
 
 ```

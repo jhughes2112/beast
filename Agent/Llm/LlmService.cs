@@ -193,6 +193,15 @@ public class LlmService
 	// forcedToolName (null = free choice) requires the model to call that exact tool this turn.
 	// maxOutputCap (0 = none) hard-limits each response's max_tokens for capped sub-session retries.
 	// guaranteed to fit the calling agent's allotted space without any post-hoc truncation.
+	// A finished turn with no tool call and no text: only thinking, or nothing. Typically a tool call the model wrote inside its
+	// reasoning. A turn the output limit cut off is not one of these: it goes to the caller, which decides whether the context is full.
+	private static bool IsEmptyTurn(ProtocolCallPayload payload)
+	{
+		return payload.ToolCalls.Count == 0
+			&& string.IsNullOrWhiteSpace(payload.AssistantText)
+			&& !ProtocolHelpers.IsCutOff(payload.FinishReason);
+	}
+
 	// Handles retry logic, rate limiting, and budget exhaustion. Returns ProtocolResult on each
 	// successful call. Context-full detection happens in CommitTurn when adding content.
 	// yieldOnInput: when true, a retry backoff is interrupted the moment session input arrives and
@@ -234,6 +243,10 @@ public class LlmService
 				// A tool-grammar failure is retried only after the model is told which tools it has: the
 				// nudge changes the request, so the retry is not the same request failing the same way.
 				const int kMaxGrammarRetries = 2;
+
+				// How many times a turn with no text and no tool call is answered with a request to continue.
+				int emptyTurns = 0;
+				const int kMaxEmptyTurns = 3;
 
 				// A stage prompt is one WE shaped — a summarizer stage, a media probe — and its caller
 				// can reshape it and try again far more cheaply than we can sit out a backoff.
@@ -419,7 +432,20 @@ public class LlmService
 						string? unrepairable = ToolDispatch.FixToolCalls(result.Payload!, toolLookup);
 						if (unrepairable == null)
 						{
-							break;
+							if (KeepsOwnConversation || emptyTurns >= kMaxEmptyTurns || !IsEmptyTurn(result.Payload!))
+							{
+								break;
+							}
+
+							// The thinking is paid for and usually right, so the turn is committed with it and the model is
+							// asked to go on from there. Asking again without it only makes the model think the same again.
+							emptyTurns++;
+							conversation.CommitAssistantTurn(result.Payload!);
+							conversation.Bundle.OnUserMessage(Nudges.EmptyTurn());
+							transport.Status(conversation.Id, $"Empty response, asking the model to continue ({emptyTurns}/{kMaxEmptyTurns})");
+							conversation.QueryLog.Note($"Model returned an empty turn (no text, no tool calls); kept its thinking and asked it to continue ({emptyTurns}/{kMaxEmptyTurns})");
+							budget.Configure(_model.Config.ContextWindow, _model.Config.MaxOutputTokens, reserveTokens, maxOutputCap, conversation.ContextLength);
+							continue;
 						}
 
 						// Tell the model what was wrong before the retry, so it corrects the call instead of

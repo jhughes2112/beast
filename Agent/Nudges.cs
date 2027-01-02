@@ -21,6 +21,7 @@ public static class Nudges
 		"A tool call in your previous response was invalid",
 		"Your previous response was rejected by the server",
 		"The conversation was compacted to free context.",
+		"Your last response had no text and no tool call.",
 	};
 
 	public static string ContinueTask(string terminatorName)
@@ -63,6 +64,12 @@ public static class Nudges
 	public static string InvalidToolCall(string problem)
 	{
 		return $"A tool call in your previous response was invalid and was discarded — it never ran. {problem}. Call the tool again with every required argument supplied correctly.";
+	}
+
+	// After a turn that holds only thinking, or nothing. The turn stays in the history, so the model goes on from its own thinking.
+	public static string EmptyTurn()
+	{
+		return "Your last response had no text and no tool call. Continue from your thinking: make the tool call, or write your answer.";
 	}
 
 	// After the server refused a response that did not fit its tool grammar: usually a call to a tool

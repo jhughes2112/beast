@@ -44,6 +44,13 @@ public class FakeLlm
 	public const string HoldSentinel = "[[fake-llm-hold]]";
 	public const int    HoldSeconds  = 20;
 
+	// Streams one piece of thinking a second for PacedSeconds, then a normal end.
+	public const string PacedSentinel = "[[fake-llm-paced]]";
+	public const int    PacedSeconds  = 5;
+
+	// Streams one piece of thinking, then only keep-alive comments for HoldSeconds.
+	public const string StallSentinel = "[[fake-llm-stall]]";
+
 	// Ask for this model id and every request is rejected as over-window, however small it really
 	// is: the provider whose real limit is nothing like the configured one, so compacting never
 	// satisfies it. Keyed on the requested MODEL rather than on anything in the conversation, so a
@@ -299,6 +306,13 @@ public class FakeLlm
 			}
 
 			context.Response.Abort();
+			return;
+		}
+
+		bool stalls = bodyText.Contains(StallSentinel, StringComparison.Ordinal);
+		if (stalls || bodyText.Contains(PacedSentinel, StringComparison.Ordinal))
+		{
+			await WriteSlowStreamAsync(context.Response, stalls, ct);
 			return;
 		}
 
@@ -587,6 +601,38 @@ public class FakeLlm
 		};
 		await WriteChunkAsync(writer, refusal.ToJsonString(), ct);
 		await writer.WriteAsync("data: [DONE]\n\n");
+	}
+
+	private static async Task WriteSlowStreamAsync(HttpListenerResponse response, bool stalls, CancellationToken ct)
+	{
+		response.StatusCode  = 200;
+		response.ContentType = "text/event-stream";
+		response.SendChunked = true;
+		try
+		{
+			using StreamWriter writer = new StreamWriter(response.OutputStream, new UTF8Encoding(false));
+			int seconds               = stalls ? HoldSeconds : PacedSeconds;
+			for (int i = 0; i < seconds; i++)
+			{
+				if (i == 0 || !stalls)
+				{
+					await WriteChunkAsync(writer, Chunk(new JsonObject { ["reasoning_content"] = "Thinking. " }, null), ct);
+				}
+				else
+				{
+					await writer.WriteAsync(": keep-alive\n\n");
+				}
+				await writer.FlushAsync(ct);
+				await Task.Delay(TimeSpan.FromSeconds(1), ct);
+			}
+			await WriteChunkAsync(writer, Chunk(new JsonObject { ["content"] = "Done." }, null), ct);
+			await WriteChunkAsync(writer,                       Chunk(new JsonObject(), "stop"), ct);
+			await writer.WriteAsync("data: [DONE]\n\n");
+		}
+		catch (Exception ex) when (ex is OperationCanceledException or IOException or HttpListenerException)
+		{
+			// The client hung up, which is what the stall is for.
+		}
 	}
 
 	private static async Task WriteSseAsync(HttpListenerResponse response, Turn turn, int promptTokens, bool openingUsage, CancellationToken ct)

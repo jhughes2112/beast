@@ -64,6 +64,11 @@ public class DisplayPrint : IDisplay
 					_answer       = content;
 					_modelFailure = null;
 				}
+				else if (type == FrameType.Thinking || type == FrameType.ToolCall)
+				{
+					// The model went on after that text, so it was no answer.
+					_answer = null;
+				}
 				else if (type == FrameType.Alert)
 				{
 					_modelFailure = content;

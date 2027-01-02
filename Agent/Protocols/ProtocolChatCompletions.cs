@@ -426,16 +426,6 @@ public class ProtocolChatCompletions
 	{
 		try
 		{
-			// A successful response that carries neither assistant text nor a tool call is a dead turn: the
-			// model emitted only thinking — typically an XML tool call buried in its reasoning that this
-			// protocol never parsed as a real call. Some local/open ChatCompletions models do this; the
-			// hosted Anthropic and Responses protocols effectively never do, which is why this lives here.
-			// Treat it like the other fixable malformations handled in this loop: discard it and re-post (with
-			// no seed the server samples afresh, and a configured seed is stepped below, so the retry is a
-			// genuinely new sample) up to the cap, rather than surfacing an empty turn the caller cannot act on.
-			int emptyRetries = 0;
-			const int kMaxEmptyRetries = 3;
-
 			for (; ; )
 			{
 				// Every attempt is logged, not just the first. The one-shot guard here made an
@@ -443,12 +433,6 @@ public class ProtocolChatCompletions
 				// this loop quietly asked again, and the log showed one request where the user
 				// watched three separate thinking blocks go by.
 				JsonObject body = BuildRequestBody(model, tools, forcedToolName, maxCompletionTokens);
-
-				// The same seed on the same request would only reproduce the empty turn being retried.
-				if (emptyRetries > 0 && model.Config.Seed.HasValue)
-				{
-					body["seed"] = TurnSeed(model.Config.Seed.Value, (JsonArray)body["messages"]!) + emptyRetries;
-				}
 
 				string? mediaNote = _media.TakeNote();
 				if (mediaNote != null)
@@ -476,16 +460,6 @@ public class ProtocolChatCompletions
 							logger.Note("Forced tool call not honored; retrying with tool_choice=required");
 							continue;
 						}
-						if (IsEmptyTurn(streamResult) && emptyRetries < kMaxEmptyRetries)
-						{
-							emptyRetries++;
-							RunTotals.AddOutputTokens(streamResult.Payload!.Billed.CompletionTokens);
-							bundle.Transport?.Status($"Empty response, retrying ({emptyRetries}/{kMaxEmptyRetries})");
-							// The turn produced no text and no tool call — usually reasoning only. The
-							// user sees that thinking on screen, so the log has to show the discard too.
-							logger.Note($"Model returned an empty turn (no text, no tool calls); retrying ({emptyRetries}/{kMaxEmptyRetries})");
-							continue;
-						}
 						return streamResult;
 					}
 					// null means the provider rejected streaming; fall through to non-streaming
@@ -495,7 +469,7 @@ public class ProtocolChatCompletions
 				string              responseBody;
 				try
 				{
-					// The same ceiling as a stream: the whole request, however long the server stays quiet.
+					// The answer arrives whole, so the request timeout covers all of it.
 					using CancellationTokenSource requestCts = ProtocolHelpers.CreateRequestTimeout(model, cancellationToken);
 					httpResponse = await PostAsync(model, body, extraHeaders, extraPayload, requestCts.Token);
 					responseBody = await httpResponse.Content.ReadAsStringAsync(requestCts.Token);
@@ -568,13 +542,6 @@ public class ProtocolChatCompletions
 						_toolChoiceMode = 1;
 						RunTotals.AddOutputTokens(usage.CompletionTokens);
 						bundle.Transport?.Status("Forced tool call not honored; retrying with tool_choice=required");
-						continue;
-					}
-					if (IsEmptyTurn(success) && emptyRetries < kMaxEmptyRetries)
-					{
-						emptyRetries++;
-						RunTotals.AddOutputTokens(usage.CompletionTokens);
-						bundle.Transport?.Status($"Empty response, retrying ({emptyRetries}/{kMaxEmptyRetries})");
 						continue;
 					}
 					return success;
@@ -1042,17 +1009,16 @@ httpResponse);
 			req.Headers.TryAddWithoutValidation(name, value);
 		}
 
-		// The request's ceiling bounds the whole stream; silence within it is waited out (see ProtocolHelpers.SharedClient).
-		using CancellationTokenSource requestCts = ProtocolHelpers.CreateRequestTimeout(model, cancellationToken);
+		using SilenceLimit silence = new SilenceLimit(model, cancellationToken);
 
 		HttpResponseMessage httpResponse;
 		try
 		{
-			httpResponse = await ProtocolHelpers.GetClient().SendAsync(req, HttpCompletionOption.ResponseHeadersRead, requestCts.Token);
+			httpResponse = await ProtocolHelpers.GetClient().SendAsync(req, HttpCompletionOption.ResponseHeadersRead, silence.Token);
 		}
 		catch (OperationCanceledException)
 		{
-			ProtocolResult? timeout = ProtocolHelpers.TimeoutOrRethrow(cancellationToken, model);
+			ProtocolResult? timeout = silence.Failure();
 			if (timeout != null)
 			{
 				return timeout;
@@ -1076,7 +1042,7 @@ httpResponse);
 
 		if (!httpResponse.IsSuccessStatusCode)
 		{
-			string errorBody       = await httpResponse.Content.ReadAsStringAsync(requestCts.Token);
+			string errorBody       = await httpResponse.Content.ReadAsStringAsync(silence.Token);
 			int    statusCode      = (int)httpResponse.StatusCode;
 			string errorLogMessage = string.IsNullOrEmpty(errorBody)
 				? $"HTTP {statusCode} with empty response body. Endpoint: {url}"
@@ -1166,12 +1132,19 @@ httpResponse);
 
 		try
 		{
-			using (Stream responseStream = await httpResponse.Content.ReadAsStreamAsync(requestCts.Token))
+			using (Stream responseStream = await httpResponse.Content.ReadAsStreamAsync(silence.Token))
 			using (StreamReader reader = new StreamReader(responseStream, Encoding.UTF8))
 			{
+				bool heard = false;
 				while (true)
 				{
-					string? line = await reader.ReadLineAsync(requestCts.Token);
+					if (heard)
+					{
+						silence.Heard(streamedCharCount + streamedToolChars > 0);
+						heard = false;
+					}
+
+					string? line = await reader.ReadLineAsync(silence.Token);
 					if (line == null)
 					{
 						break;
@@ -1187,6 +1160,8 @@ httpResponse);
 					{
 						break;
 					}
+
+					heard = true;
 
 					JsonNode? chunkNode = JsonNode.Parse(data);
 					if (chunkNode == null)
@@ -1354,9 +1329,9 @@ httpResponse);
 		}
 		catch (OperationCanceledException)
 		{
-			// A stream that ran into its ceiling is a failure, not a user cancel: report it as one rather
+			// A stream that went silent is a failure, not a user cancel: report it as one rather
 			// than unwinding the turn as an interrupt.
-			ProtocolResult? timeout = ProtocolHelpers.TimeoutOrRethrow(cancellationToken, model);
+			ProtocolResult? timeout = silence.Failure();
 			if (timeout != null)
 			{
 				return timeout;
@@ -1497,19 +1472,6 @@ httpResponse);
 		decimal estimatedCost = (livePromptTokens / 1_000_000m) * model.Config.Cost.Input
 							  + (outputTokens / 1_000_000m) * model.Config.Cost.Output;
 		onProgress(livePromptTokens, outputTokens, estimatedCost, liveCachedTokens);
-	}
-
-	// A successful turn that produced no tool call and no assistant text — only thinking, or nothing.
-	// There is nothing for the caller to act on, so the loop discards and re-posts it. A turn the output
-	// limit cut off is not one of these: the same request with the same limit is cut off the same way,
-	// so it goes up to LlmService, which decides whether it means the context is full.
-	private static bool IsEmptyTurn(ProtocolResult result)
-	{
-		return result.Outcome == ProtocolCallOutcome.Success
-			&& result.Payload != null
-			&& result.Payload.ToolCalls.Count == 0
-			&& string.IsNullOrWhiteSpace(result.Payload.AssistantText)
-			&& !ProtocolHelpers.IsCutOff(result.Payload.FinishReason);
 	}
 
 	// A forced turn that returned no tool call means the server did not honor the tool_choice form — some

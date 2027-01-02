@@ -9,6 +9,8 @@ public static class DisplayPrintTests
 	{
 		ctx.AssertEqual(                        0,   ExitCodeOf(FrameType.Output), "DisplayPrint: an answer exits with 0");
 		ctx.AssertEqual(DisplayPrint.ExitNoAnswer, ExitCodeOf(FrameType.ToolCall), "DisplayPrint: a turn without a text has no answer");
+		ctx.AssertEqual(DisplayPrint.ExitNoAnswer,                   ExitCodeOf(FrameType.Output, FrameType.ToolCall, FrameType.ToolResponse, FrameType.Thinking), "DisplayPrint: a text before the last tool call is no answer");
+		ctx.AssertEqual(                        0, ExitCodeOf(FrameType.Output, FrameType.ToolCall, FrameType.ToolResponse, FrameType.Thinking, FrameType.Output), "DisplayPrint: an answer after the work");
 		ctx.AssertEqual(DisplayPrint.ExitModelFailed, ExitCodeOf(FrameType.Alert), "DisplayPrint: a model that failed at once");
 		ctx.AssertEqual(DisplayPrint.ExitModelFailed, ExitCodeOf(FrameType.Output, FrameType.ToolCall, FrameType.Alert), "DisplayPrint: a text before the failure is no answer");
 		ctx.AssertEqual(0, ExitCodeOf(FrameType.Alert, FrameType.Output), "DisplayPrint: another model answered after the failure");

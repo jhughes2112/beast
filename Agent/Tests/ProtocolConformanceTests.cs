@@ -185,7 +185,7 @@ public static class ProtocolConformanceTests
 	}
 
 	// No configured seed sends none. A configured one, zero included, goes out on ChatCompletions, and an
-	// empty-turn retry steps it because the same seed would reproduce the same empty turn. The other two
+	// request after an empty turn steps it, as after any assistant turn. The other two
 	// APIs have no seed field, so a configured seed must stay off their wire.
 	private static async Task TestSeedAsync(TestContext ctx, FakeProvider server, Api api, CancellationToken ct)
 	{
@@ -211,17 +211,17 @@ public static class ProtocolConformanceTests
 			server.Enqueue(FakeReply.Say("answer"));
 			await StepAsync(retried, ct);
 			ctx.AssertEqual(41L, server.Requests()[0].Body["seed"]?.GetValue<long>() ?? -1L, $"{api.Name} Seed: the configured value is sent");
-			ctx.AssertEqual(42L, server.Requests()[1].Body["seed"]?.GetValue<long>() ?? -1L, $"{api.Name} Seed: an empty-turn retry steps it");
+			ctx.AssertEqual(42L, server.Requests()[1].Body["seed"]?.GetValue<long>() ?? -1L, $"{api.Name} Seed: the request after an empty turn steps it");
 
 			// Each assistant turn already in the conversation steps it too, so no two turns share their random draws.
 			retried.Session.Bundle.OnUserMessage("again");
 			server.Enqueue(FakeReply.Say("second answer"));
 			await StepAsync(retried, ct);
-			ctx.AssertEqual(42L, server.Requests()[2].Body["seed"]?.GetValue<long>() ?? -1L, $"{api.Name} Seed: the next turn adds one per assistant turn before it");
+			ctx.AssertEqual(43L, server.Requests()[2].Body["seed"]?.GetValue<long>() ?? -1L, $"{api.Name} Seed: the next turn adds one per assistant turn before it");
 			retried.Session.Bundle.OnUserMessage("and again");
 			server.Enqueue(FakeReply.Say("third answer"));
 			await StepAsync(retried, ct);
-			ctx.AssertEqual(43L, server.Requests()[3].Body["seed"]?.GetValue<long>() ?? -1L, $"{api.Name} Seed: and keeps moving on");
+			ctx.AssertEqual(44L, server.Requests()[3].Body["seed"]?.GetValue<long>() ?? -1L, $"{api.Name} Seed: and keeps moving on");
 		}
 		else
 		{
@@ -333,13 +333,36 @@ public static class ProtocolConformanceTests
 		ctx.AssertEqual(        1,         server.Requests().Count, $"{api.Name} CutOff: without a repair retry");
 		ctx.AssertEqual(committed, rig.Session.Data.Messages.Count, $"{api.Name} CutOff: and never enters the history");
 
-		// An empty turn that was NOT cut off is still retried.
+		// An empty turn that was NOT cut off stays in the history with its thinking, and the model is asked to continue.
 		rig = Build(server, api);
 		rig.Session.Bundle.OnUserMessage("hello");
 		server.Enqueue(FakeReply.Turn("only thought", string.Empty, new List<(string, string, string)>()));
 		server.Enqueue(FakeReply.Say("answer"));
-		ProtocolResult retried = await StepAsync(rig, ct);
-		ctx.AssertEqual("answer", retried.Payload?.AssistantText ?? string.Empty, $"{api.Name} CutOff: an empty turn that finished normally is still retried");
+		ProtocolResult continued = await StepAsync(rig, ct);
+		ctx.AssertEqual("answer", continued.Payload?.AssistantText ?? string.Empty, $"{api.Name} EmptyTurn: the model answers after it");
+		string second = server.Requests()[1].Body.ToJsonString();
+		ctx.Assert(second.Contains("had no text and no tool call", StringComparison.Ordinal), $"{api.Name} EmptyTurn: the next request asks the model to continue");
+		if (api.Protocol == DetectedProtocol.ChatCompletions)
+		{
+			ctx.Assert(second.Contains("only thought", StringComparison.Ordinal), $"{api.Name} EmptyTurn: the next request carries the thinking");
+		}
+		bool kept = false;
+		foreach (CanonicalMessage message in rig.Session.Data.Messages)
+		{
+			kept = kept || (message is AssistantMessage turn && turn.Thinking == "only thought");
+		}
+		ctx.Assert(kept, $"{api.Name} EmptyTurn: the history keeps the thinking");
+
+		// A model that stays empty is asked three times, then the empty turn goes to the caller.
+		rig = Build(server, api);
+		rig.Session.Bundle.OnUserMessage("hello");
+		for (int i = 0; i < 4; i++)
+		{
+			server.Enqueue(FakeReply.Turn($"thought {i}", string.Empty, new List<(string, string, string)>()));
+		}
+		ProtocolResult empty = await StepAsync(rig, ct);
+		ctx.AssertEqual(ProtocolCallOutcome.Success, empty.Outcome, $"{api.Name} EmptyTurn: a model that stays empty is no failure");
+		ctx.AssertEqual(4, server.Requests().Count, $"{api.Name} EmptyTurn: and is asked to continue three times");
 
 		// Unmeasured, the ask is only the model's 4096 allowance: nowhere near the line.
 		rig = Build(server, api);

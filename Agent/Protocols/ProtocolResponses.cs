@@ -376,7 +376,7 @@ public class ProtocolResponses
 				string              responseBody;
 				try
 				{
-					// The same ceiling as a stream: the whole request, however long the server stays quiet.
+					// The answer arrives whole, so the request timeout covers all of it.
 					using CancellationTokenSource requestCts = ProtocolHelpers.CreateRequestTimeout(model, cancellationToken);
 					httpResponse = await ProtocolHelpers.GetClient().SendAsync(req, requestCts.Token);
 					responseBody = await httpResponse.Content.ReadAsStringAsync(requestCts.Token);
@@ -705,17 +705,16 @@ public class ProtocolResponses
 			req.Headers.TryAddWithoutValidation(name, value);
 		}
 
-		// The request's ceiling bounds the whole stream; silence within it is waited out (see ProtocolHelpers.SharedClient).
-		using CancellationTokenSource requestCts = ProtocolHelpers.CreateRequestTimeout(model, cancellationToken);
+		using SilenceLimit silence = new SilenceLimit(model, cancellationToken);
 
 		HttpResponseMessage httpResponse;
 		try
 		{
-			httpResponse = await ProtocolHelpers.GetClient().SendAsync(req, HttpCompletionOption.ResponseHeadersRead, requestCts.Token);
+			httpResponse = await ProtocolHelpers.GetClient().SendAsync(req, HttpCompletionOption.ResponseHeadersRead, silence.Token);
 		}
 		catch (OperationCanceledException)
 		{
-			ProtocolResult? timeout = ProtocolHelpers.TimeoutOrRethrow(cancellationToken, model);
+			ProtocolResult? timeout = silence.Failure();
 			if (timeout != null)
 			{
 				return timeout;
@@ -738,7 +737,7 @@ public class ProtocolResponses
 
 		if (!httpResponse.IsSuccessStatusCode)
 		{
-			string errorBody  = await httpResponse.Content.ReadAsStringAsync(requestCts.Token);
+			string errorBody  = await httpResponse.Content.ReadAsStringAsync(silence.Token);
 			int    statusCode = (int)httpResponse.StatusCode;
 
 			// Checked before the streaming-support verdict below: a request refused for asking after
@@ -805,6 +804,7 @@ public class ProtocolResponses
 		string?   openStreamTag     = null;
 		int       liveInputTokens   = 0;
 		int       liveCachedTokens  = 0;
+		bool      outputBegan       = false;
 
 		// Every finished output item as it streams. The ChatGPT backend's response.completed can carry
 		// an empty output (store=false), in which case these ARE the response.
@@ -812,12 +812,19 @@ public class ProtocolResponses
 
 		try
 		{
-			using (Stream responseStream = await httpResponse.Content.ReadAsStreamAsync(requestCts.Token))
+			using (Stream responseStream = await httpResponse.Content.ReadAsStreamAsync(silence.Token))
 			using (StreamReader reader = new StreamReader(responseStream, Encoding.UTF8))
 			{
+				bool heard = false;
 				while (true)
 				{
-					string? line = await reader.ReadLineAsync(requestCts.Token);
+					if (heard)
+					{
+						silence.Heard(outputBegan);
+						heard = false;
+					}
+
+					string? line = await reader.ReadLineAsync(silence.Token);
 					if (line == null)
 					{
 						break;
@@ -834,6 +841,8 @@ public class ProtocolResponses
 						break;
 					}
 
+					heard = true;
+
 					JsonNode? eventNode = JsonNode.Parse(data);
 					if (eventNode == null)
 					{
@@ -841,6 +850,7 @@ public class ProtocolResponses
 					}
 
 					string? eventType = eventNode["type"]?.GetValue<string>();
+					outputBegan       = outputBegan || (eventType != null && eventType.EndsWith(".delta", StringComparison.Ordinal));
 
 					// Any event that carries a response.usage.input_tokens establishes the input
 					// baseline for live frames. response.created and response.in_progress provide
@@ -934,8 +944,8 @@ public class ProtocolResponses
 		}
 		catch (OperationCanceledException)
 		{
-			// A stream that ran into its ceiling is a failure, not a user cancel.
-			ProtocolResult? timeout = ProtocolHelpers.TimeoutOrRethrow(cancellationToken, model);
+			// A stream that went silent is a failure, not a user cancel.
+			ProtocolResult? timeout = silence.Failure();
 			if (timeout != null)
 			{
 				return timeout;

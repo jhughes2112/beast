@@ -20,13 +20,11 @@ static class ProtocolHelpers
 	// permanent client error and mark a perfectly healthy model down. So the client's own timeout is
 	// disabled and every request carries its own deadline instead (CreateRequestTimeout below).
 	//
-	// Silence is not failure either. A model thinking inside a forced tool call streams nothing until
-	// the call parses, a request queued behind another on a one-slot server streams nothing, and a long
-	// prefill streams nothing — the silence deadline this used to be killed all three, and the identical
-	// retry did it again (five 5-minute attempts, every one of them thrown away). What says a server is
-	// gone is the connection: a crashed server closes it at once, and TCP keepalive probes find a dead
-	// host or a broken network within about a minute whether or not tokens are flowing. The request
-	// deadline is only a generous ceiling for a server that is alive but stuck.
+	// A server that is gone shows in the connection: a crashed server closes it at once, and TCP keepalive
+	// probes find a dead host or a broken network within about a minute. A server that is alive but stuck
+	// shows in its silence (SilenceLimit). A healthy server can be silent for long before its first output:
+	// a long prefill, a request queued behind another on a one-slot server, and a model thinking inside a
+	// forced tool call all stream nothing.
 	private static readonly HttpClient SharedClient = new HttpClient(new WorkTimingHandler(new SocketsHttpHandler { ConnectCallback = ConnectWithKeepAliveAsync }))
 	{
 		Timeout                      = Timeout.InfiniteTimeSpan,
@@ -39,7 +37,8 @@ static class ProtocolHelpers
 	private const int kKeepAliveIntervalSeconds = 10;
 	private const int kKeepAliveProbes          = 3;
 
-	// The ceiling on one request when the model's config sets none.
+	// The wait for the first output when the model's config sets none. It covers a full prefill of 1M tokens at 278 tok/s,
+	// and of 690,000 tokens at 192 tok/s.
 	private const int kDefaultRequestTimeoutSeconds = 3600;
 
 	private static async ValueTask<Stream> ConnectWithKeepAliveAsync(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
@@ -108,15 +107,14 @@ static class ProtocolHelpers
 		return line.Length > 5 && line[5] == ' ' ? line.Substring(6) : line.Substring(5);
 	}
 
-	// The ceiling on one request to this model, in seconds: how long a server that is alive but stuck may
-	// hold a turn. Configurable because a slow machine can legitimately need longer.
+	// How long this model may take to its first output, in seconds. Configurable because a slow machine can need longer.
 	public static int RequestTimeoutSeconds(LlmModel model)
 	{
 		return model.Config.RequestTimeoutSeconds > 0 ? model.Config.RequestTimeoutSeconds : kDefaultRequestTimeoutSeconds;
 	}
 
-	// A linked source that trips on the caller's cancel OR on the request's ceiling. The ceiling is never
-	// pushed out: silence on a healthy connection is waited out, and a dead one is found by keepalive.
+	// For a request that is not streamed, whose whole answer arrives at once: a linked source that trips on the
+	// caller's cancel or on the request timeout. A streamed request uses SilenceLimit.
 	public static CancellationTokenSource CreateRequestTimeout(LlmModel model, CancellationToken cancellationToken)
 	{
 		CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -125,8 +123,7 @@ static class ProtocolHelpers
 	}
 
 	// Classifies an OperationCanceledException raised by an HTTP call. When the caller's own token is NOT
-	// the one that tripped, the request ran into its ceiling: the server held the connection open for the
-	// whole of it without finishing. Sending the same request again would be held the same way, so the
+	// the one that tripped, the request timed out: the server held the connection open and sent nothing. Sending the same request again would be held the same way, so the
 	// result is a plain failure — the session falls back to another model or stops for the user — rather
 	// than a Transient one the loop retries. Returns null when the caller genuinely cancelled, in which
 	// case the protocol must rethrow so the cancel propagates as a real interrupt.
@@ -135,10 +132,14 @@ static class ProtocolHelpers
 		ProtocolResult? result = null;
 		if (!cancellationToken.IsCancellationRequested)
 		{
-			int seconds = RequestTimeoutSeconds(model);
-			result      = ProtocolResult.Failed($"Request to {model.Config.Name} did not finish within its {seconds}s ceiling, though the connection stayed up. Not retried: the same request would be held the same way.");
+			result = SilenceFailure(model, RequestTimeoutSeconds(model));
 		}
 		return result;
+	}
+
+	public static ProtocolResult SilenceFailure(LlmModel model, int seconds)
+	{
+		return ProtocolResult.Failed($"{model.Config.Name} sent nothing for {seconds}s while Beast waited for its output, though the connection stayed up. Not retried: the same request would be held the same way.");
 	}
 
 	public static bool IsRateLimited(HttpResponseMessage response, string responseBody)

@@ -292,15 +292,15 @@ public class ProtocolAnthropic
 
 				logger.Write(model.Config.Name, model.Endpoint, body.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
 
-				// Fresh ceiling per attempt, covering the whole stream ReadStreamAsync reads.
-				using CancellationTokenSource requestCts = ProtocolHelpers.CreateRequestTimeout(model, cancellationToken);
+				// A fresh limit per attempt; ReadStreamAsync restarts it as the model sends.
+				using SilenceLimit silence = new SilenceLimit(model, cancellationToken);
 
 				using HttpRequestMessage request   = BuildRequest(model.Endpoint, body, model, extraHeaders);
-				using HttpResponseMessage response = await ProtocolHelpers.GetClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestCts.Token);
+				using HttpResponseMessage response = await ProtocolHelpers.GetClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, silence.Token);
 
 				if (!response.IsSuccessStatusCode)
 				{
-					string responseBody = await response.Content.ReadAsStringAsync(requestCts.Token);
+					string responseBody = await response.Content.ReadAsStringAsync(silence.Token);
 					int    statusCode   = (int)response.StatusCode;
 
 					if (statusCode == 429 || ProtocolHelpers.IsRateLimited(response, responseBody))
@@ -373,7 +373,7 @@ public class ProtocolAnthropic
 					return ProtocolHelpers.TransientFailure("Anthropic", statusCode, responseBody, logger, model.Config.Name, model.Endpoint, model.ConfigId, response);
 				}
 
-				return await ReadStreamAsync(response, model, bundle, onProgress, logger, requestCts);
+				return await ReadStreamAsync(response, model, bundle, onProgress, logger, silence);
 			}
 		}
 		catch (OperationCanceledException)
@@ -421,11 +421,9 @@ public class ProtocolAnthropic
 
 	// Reads the SSE stream, assembling the assistant message block-by-block while streaming text
 	// and thinking deltas to the client, then commits the turn.
-	// Takes the request's own deadline source: its ceiling bounds the whole stream, and silence within
-	// it is waited out (see ProtocolHelpers.SharedClient).
-	private async Task<ProtocolResult> ReadStreamAsync(HttpResponseMessage response, LlmModel model, ListenerBundle bundle, LiveUsageProgress onProgress, SessionLogger logger, CancellationTokenSource requestCts)
+	private async Task<ProtocolResult> ReadStreamAsync(HttpResponseMessage response, LlmModel model, ListenerBundle bundle, LiveUsageProgress onProgress, SessionLogger logger, SilenceLimit silence)
 	{
-		CancellationToken cancellationToken = requestCts.Token;
+		CancellationToken cancellationToken = silence.Token;
 
 		SortedDictionary<int, BlockBuilder> blocks = new SortedDictionary<int, BlockBuilder>();
 		string? openStreamTag       = null;
@@ -443,8 +441,15 @@ public class ProtocolAnthropic
 			using Stream stream       = await response.Content.ReadAsStreamAsync(cancellationToken);
 			using StreamReader reader = new StreamReader(stream);
 
+			bool heard = false;
 			for (; ; )
 			{
+				if (heard)
+				{
+					silence.Heard(streamedChars + streamedToolChars > 0);
+					heard = false;
+				}
+
 				string? line = await reader.ReadLineAsync(cancellationToken);
 				if (line == null)
 				{
@@ -465,6 +470,7 @@ public class ProtocolAnthropic
 				}
 
 				sawEvent = true;
+				heard    = type != "ping";
 
 				if (type == "message_start")
 				{
@@ -628,6 +634,12 @@ public class ProtocolAnthropic
 		}
 		catch (OperationCanceledException)
 		{
+			ProtocolResult? timeout = silence.Failure();
+			if (timeout != null)
+			{
+				return timeout;
+			}
+
 			throw;
 		}
 		catch (Exception ex)

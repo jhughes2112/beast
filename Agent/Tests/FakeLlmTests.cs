@@ -148,7 +148,7 @@ public static class FakeLlmTests
 		await TestAccountErrorIsNotOverflowAsync(ctx, model, cts.Token);
 		await TestGrammarFailureIsNotRetriedAsync(ctx, server, model, cts.Token);
 		await TestGrammarFailureRetriesWithToolsNamedAsync(ctx, server, model, cts.Token);
-		await TestHeldRequestFailsOnceAtItsCeilingAsync(ctx, server, cts.Token);
+		await TestSilentModelFailsOnceAsync(ctx, server, cts.Token);
 		await TestHugeConversationAlwaysSummarizesAsync(ctx, model, registry, roleService, cts.Token);
 		await TestChokingServerStillSummarizesAsync(ctx, registry, roleService, cts.Token);
 		await TestWholeTranscriptReachesTheModelAsync(ctx, server, model, registry, roleService, cts.Token);
@@ -430,6 +430,64 @@ public static class FakeLlmTests
 		ctx.AssertContains(failed.ErrorMessage ?? string.Empty, "retries naming the tools", "GrammarRetry: the report says the retries were made");
 	}
 
+	// A model that sends nothing while its turn waits for output fails once, with no resend. Keep-alive comments are not output.
+	// A model that keeps sending is never cut off, however long its turn takes.
+	private static async Task TestSilentModelFailsOnceAsync(TestContext ctx, FakeLlm server, CancellationToken ct)
+	{
+		const int kLimitSeconds = 2;
+		ModelConfig config = new ModelConfig
+		{
+			Id                    = FakeLlm.ModelId,
+			Name                  = "Fake Slow",
+			ContextWindow         = FakeLlm.ContextWindow,
+			MaxOutputTokens       = 8192,
+			RequestTimeoutSeconds = kLimitSeconds,
+		};
+		LlmModel model = new LlmModel(FakeLlm.ModelId, server.ChatEndpoint, "fake-key", new List<JsonObject>(), new List<JsonObject>(), config);
+
+		foreach (string sentinel in new[] { FakeLlm.HoldSentinel, FakeLlm.StallSentinel, FakeLlm.PacedSentinel })
+		{
+			TestCaptureTransport transport = new TestCaptureTransport();
+			Session              session   = BuildSession("silence", model, transport);
+			session.Bundle.OnUserMessage($"Continue the work. {sentinel}");
+
+			int            served = server.RequestsServed;
+			Stopwatch      clock  = Stopwatch.StartNew();
+			ProtocolResult result = await BuildService(model).RunToCompletionAsync(session, Array.Empty<Tool>(), null, 0, 0, false, transport, ct);
+			clock.Stop();
+
+			ctx.AssertEqual(served + 1, server.RequestsServed, $"Silence {sentinel}: the request is sent once");
+			if (sentinel == FakeLlm.PacedSentinel)
+			{
+				ctx.AssertEqual(ProtocolCallOutcome.Success, result.Outcome, $"Silence {sentinel}: a model that keeps sending outlasts the limit");
+				ctx.Assert(clock.Elapsed > TimeSpan.FromSeconds(kLimitSeconds), $"Silence {sentinel}: the turn took longer than the limit ({clock.Elapsed.TotalSeconds:F1}s)");
+			}
+			else
+			{
+				ctx.AssertEqual(ProtocolCallOutcome.Failed, result.Outcome, $"Silence {sentinel}: a failure, not a transient to retry");
+				ctx.AssertContains(result.ErrorMessage ?? string.Empty, $"sent nothing for {kLimitSeconds}s", $"Silence {sentinel}: the failure says so");
+				ctx.Assert(clock.Elapsed < TimeSpan.FromSeconds(FakeLlm.HoldSeconds / 2), $"Silence {sentinel}: it ends at the limit, not when the server lets go ({clock.Elapsed.TotalSeconds:F1}s)");
+			}
+		}
+
+		TestSilenceLimitSeconds(ctx,     0,  3600, SilenceLimit.kBetweenOutputSeconds);
+		TestSilenceLimitSeconds(ctx, 21600, 21600, SilenceLimit.kBetweenOutputSeconds);
+		TestSilenceLimitSeconds(ctx, 90, 90, 90);
+	}
+
+	private static void TestSilenceLimitSeconds(TestContext ctx, int configured, int first, int between)
+	{
+		ModelConfig config         = new ModelConfig { Id = "m", Name = "m", RequestTimeoutSeconds = configured };
+		LlmModel    model          = new LlmModel("m", "http://localhost", string.Empty, new List<JsonObject>(), new List<JsonObject>(), config);
+		using SilenceLimit silence = new SilenceLimit(model, CancellationToken.None);
+
+		ctx.AssertEqual(first, silence.Seconds, $"Silence {configured}: the wait for the first output");
+		silence.Heard(false);
+		ctx.AssertEqual(first, silence.Seconds, $"Silence {configured}: the same until output begins");
+		silence.Heard(true);
+		ctx.AssertEqual(between, silence.Seconds, $"Silence {configured}: the wait between outputs");
+	}
+
 	// The exact shape a compaction successor has on its very first request: real content in the
 	// conversation, no measurement of it yet (CurrentContextSize is 0 until a response reports one),
 	// and a provider that counts prompt + max_tokens against its window. The budget used to read the
@@ -437,37 +495,6 @@ public static class FakeLlmTests
 	// overran and came back worded as overflow — which compacts, which builds another unmeasured
 	// successor, which does the same thing. The field log has eleven of them in nine minutes, each
 	// dying on request one. The first request has to fit.
-	// A server that takes the request and then goes quiet with the connection up. Silence alone was
-	// once the failure signal: after 300 s the request was abandoned and the identical one resent, five
-	// times, though the server was busy (a model thinking inside a forced tool call streams nothing).
-	// Now silence is waited out and only the request's ceiling ends it — once, with no resend, since
-	// the same request would be held the same way.
-	private static async Task TestHeldRequestFailsOnceAtItsCeilingAsync(TestContext ctx, FakeLlm server, CancellationToken ct)
-	{
-		ModelConfig heldConfig = new ModelConfig
-		{
-			Id                    = FakeLlm.ModelId,
-			Name                  = "Fake Held",
-			ContextWindow         = FakeLlm.ContextWindow,
-			MaxOutputTokens       = 8192,
-			RequestTimeoutSeconds = 2,
-		};
-		LlmModel             held      = new LlmModel(FakeLlm.ModelId, server.ChatEndpoint, "fake-key", new List<JsonObject>(), new List<JsonObject>(), heldConfig);
-		TestCaptureTransport transport = new TestCaptureTransport();
-		Session              session   = BuildSession("held", held, transport);
-		session.Bundle.OnUserMessage($"Continue the work. {FakeLlm.HoldSentinel}");
-
-		int            served = server.RequestsServed;
-		Stopwatch      clock  = Stopwatch.StartNew();
-		ProtocolResult result = await BuildService(held).RunToCompletionAsync(session, Array.Empty<Tool>(), null, 0, 0, false, transport, ct);
-		clock.Stop();
-
-		ctx.AssertEqual(ProtocolCallOutcome.Failed,        result.Outcome, "HeldRequest: a request past its ceiling is a failure, not a transient to retry");
-		ctx.AssertEqual(                served + 1, server.RequestsServed, "HeldRequest: the held request is sent once, never resent");
-		ctx.AssertContains(result.ErrorMessage ?? string.Empty, "ceiling", "HeldRequest: the failure names the ceiling it ran into");
-		ctx.Assert(clock.Elapsed < TimeSpan.FromSeconds(FakeLlm.HoldSeconds / 2), $"HeldRequest: it ends at the ceiling, not when the server lets go ({clock.Elapsed.TotalSeconds:F1}s)");
-	}
-
 	private static async Task TestFirstRequestFitsTheWindowAsync(TestContext ctx, LlmModel model, CancellationToken ct)
 	{
 		TestCaptureTransport transport = new TestCaptureTransport();
